@@ -24,7 +24,7 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/bt/cfg*.json` | Basalt C++ engine configs (2-GPU partitions) |
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
-| `pc2/fast-2026-11/` | **FP4-Local speed-up (2026-11-21)**: per-change A/B table, current launch script, reproducible patch build (3 unmerged upstream PRs + a KV-offload fix), probe/offload-check tools, all raw results |
+| `pc2/fast-2026-11/` | **FP4-Local speed-up (2026-11-21)**: per-change A/B table, current launch script, reproducible patch build (4 unmerged upstream PRs + a KV-offload fix), probe/offload-check tools, all raw results |
 | `pc2/launch-r10.sh` | Earlier NVFP4 launch config on the r10 community image (YaRN 524K corrected, `--max-num-seqs` matched to CUDA-graph capture boundary) |
 | `strata/` | Cross-rig comparison records |
 

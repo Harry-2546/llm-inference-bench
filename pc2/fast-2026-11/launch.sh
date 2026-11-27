@@ -1,6 +1,7 @@
 #!/bin/bash
 # Qwen3.8-Flash-Next FP4-Local on 4x RTX 5090 (TP4), upstream vLLM nightly 8586ccb + mounted patches.
-# Serving config as of 2026-11-21 (see README.md in this directory for the per-change measurements).
+# Serving config as of 2026-11-27 (see README.md in this directory for the per-change measurements;
+# --max-num-inflight-kv-loads 2 was added on 2026-11-25, see ../recipe-2026-11-27/).
 #
 # Prereqs:
 #   patches/build_patches.sh "$PATCH_DIR"     # 13 patched vLLM files (#66277, #68472-#68474, local KV-offload fix)
@@ -62,6 +63,7 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host --sh
   --speculative-config "$SPEC" \
   --moe-backend b12x --linear-backend b12x \
   --max-num-batched-tokens 4096 \
+  --max-num-inflight-kv-loads 2 \
   --quantization-config '{"linear":{"phase":{"decode":"mxfp8","prefill":"mxfp8"}}}' \
   "${VIS_ARGS[@]}"
 

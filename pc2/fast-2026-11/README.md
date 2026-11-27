@@ -2,7 +2,9 @@
 
 Goal: serve the FP4-Local checkpoint of Qwen3.8-Flash-Next faster than our NVFP4 baseline on the same rig, with quality roughly unchanged. One day, about 30 configurations, 1% decision threshold.
 
-Stack: upstream vLLM nightly `8586ccb` (0.34.0rc1.dev1014, FlashInfer 0.7.4) with TP4, `modelopt_mixed` quantization, MTP speculative decoding (3 draft tokens), and YaRN 524K. Three unmerged upstream PRs and one local fix are mounted read-only over the image, which itself stays unmodified.
+Stack: upstream vLLM nightly `8586ccb` (0.34.0rc1.dev1014, FlashInfer 0.7.4) with TP4, `modelopt_mixed` quantization, MTP speculative decoding (3 draft tokens), and YaRN 524K. Four unmerged upstream PRs (#66277 and the #68472–#68474 stack) and one local fix are mounted read-only over the image, which itself stays unmodified.
+
+> **Update 2026-11-27:** a production record (about 15,400 requests), two incidents and one config change since this run are in [`../recipe-2026-11-27/`](../recipe-2026-11-27/). Corrections to this page are marked *(corrected 11-27)*.
 
 ## Result
 
@@ -25,13 +27,13 @@ All relative to u6 (upstream + #66277 + MoE W4A16), which averaged 373 single an
 | Vision encoder data-parallel (needed on TP4, see below) | −1.1% | −0.7% | | ✅ |
 | `--max-num-batched-tokens 4096` (from 2048) | −3.8% (unexplained) | +1.4% | **−32%** | ✅ |
 | Phase-split MXFP8 activations (#68472–#68474) | flat | +1.9% | | ✅ |
-| Batch-sharded sampling | −3% | +0.9% when stacked | | ❌ |
+| Batch-sharded sampling | −2.8% | +4.8% alone, +0.9% on top of the NVFP4 draft head | | ❌ |
 | 4 draft tokens (with or without a dynamic count) | −3% | −2 to −7% | | ❌ |
 | torch.compile on (model defaults to breakable CUDA graphs) | −2.7% | −4.5% | +0.4 s | ❌ |
 | + all-reduce/RMSNorm fusion (requires compile) | −3.1% | −2.5% | | ❌ |
 | b12x PCIe all-reduce vs FlashInfer PCIe IPC | −4% | | | ❌ |
 | Prefill chunk 6144 / 3072 | | −5% / — | +0 / +3 s | ❌ |
-| Draft LM head FP8 | no SM120 kernel, won't start | | | ❌ |
+| Draft LM head FP8 | won't start with `--linear-backend b12x` (corrected on 11-27, see [`../recipe-2026-11-27/`](../recipe-2026-11-27/)) | | | ❌ |
 
 Findings:
 1. Upstream `8586ccb` with b12x linear layers hits an illegal memory access at concurrency ≥ 2 (the b12x kernels get unloaded). #66277 fixes it, and without b12x linear layers the model is 4–5% slower.
@@ -47,6 +49,7 @@ Findings:
 | `--kv-cache-memory` 5.0e9 → 4.8e9 | `--kv-cache-memory` skips memory profiling, so it reserves no headroom | +0.3 GiB/card headroom, still 1.13× one 524K request |
 | BF16 vision tower instead of the quantized one | Quantized vision (FP8 attention + W4A16 MLP) breaks the default TP "weights" encoder mode (`features size is not multiple of 16`) | Original-precision vision, −0.09 GiB/card, speed unchanged |
 | `expandable_segments:True` + local patch | A 512 MiB QSA-indexer workspace OOMed on a card with 400 MB free plus 543 MB fragmented | 0 OOM since; single 361.4 / 8-way 1,375 / 4.65 s (3 runs) |
+| `--max-num-inflight-kv-loads 2` (added 2026-11-25) | After an illegal memory access with five CPU→GPU prefix loads in flight (see [`../recipe-2026-11-27/`](../recipe-2026-11-27/)) | Mitigation, not a fix: none in about 5,700 requests since |
 
 **Why the local patch exists.** vLLM refuses `expandable_segments:True` with any KV connector unless `--enable-cumem-allocator` is also set, and in our setup the cumem allocator OOMs during weight loading. For `SimpleCPUOffloadConnector` the check is a false positive: the connector records the KV tensors' `data_ptr` and copies with `cuMemcpyBatchAsync`, and the host side is plain `cudaHostRegister`, so there is no RDMA registration for a VMM remap to break. Upstream discussion: vllm#42405. The patch is a five-line exemption in `_verify_kv_transfer_compat`; see `patches/local/`.
 
