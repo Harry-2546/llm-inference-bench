@@ -1,6 +1,6 @@
 # llm-inference-bench
 
-Reproducible benchmark harnesses and measurement discipline for multi-GPU LLM serving — developed on a 4×RTX 5090 rig (PEX88096 switch, vLLM TP4 (+EP on r10), Qwen3.8-Flash-Next NVFP4 / FP4-Local, MTP speculative decoding; see companion repo [`quad-rtx5090-inference-server`](https://github.com/Harry-2546/quad-rtx5090-inference-server)).
+Reproducible benchmark harnesses and measurement discipline for multi-GPU LLM serving — developed on a 4×RTX 5090 rig (PEX88096 switch, vLLM TP4 (+EP on r10), Qwen3.8-Flash-Next NVFP4 / FP4-Local, MTP speculative decoding; see companion repos [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) for the serving recipe and [`quad-rtx5090-inference-server`](https://github.com/Harry-2546/quad-rtx5090-inference-server) for the hardware).
 
 These are the tools behind every performance number I publish. The point of this repo is less the scripts and more the **rules they enforce**.
 
@@ -24,13 +24,24 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/bt/cfg*.json` | Basalt C++ engine configs (2-GPU partitions) |
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
+| `pc2/bench-2026-11-28/` | Speed tests of the 11-28 production config (quick/normal scripts), why the older pages' numbers differ |
+| `pc2/nopad-2026-11-28/` | Patch removing the b12x W4A16 MoE padding (160 → 192 per rank): diff, alternated A/B (+6.2% single, +5.7% 8-way, 3.9 GB freed per card) |
 | `pc2/fast-2026-11/` | **FP4-Local speed-up (2026-11-21)**: per-change A/B table, current launch script, reproducible patch build (4 unmerged upstream PRs + a KV-offload fix), probe/offload-check tools, all raw results |
 | `pc2/launch-r10.sh` | Earlier NVFP4 launch config on the r10 community image (YaRN 524K corrected, `--max-num-seqs` matched to CUDA-graph capture boundary) |
 | `strata/` | Cross-rig comparison records |
 
 ## Headline results (all reproducible with these scripts)
 
-**Current (2026-11-21, FP4-Local on upstream vLLM `8586ccb` + patches; details in [`pc2/fast-2026-11/`](pc2/fast-2026-11/)):**
+**Current (2026-11-28, FP4-Local on upstream vLLM `8586ccb` + 17 patched files, no MoE padding; scripts and config in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm), raw results in [`pc2/bench-2026-11-28/`](pc2/bench-2026-11-28/)):**
+
+| Metric | Single stream | 8-way |
+|---|---|---|
+| Explanatory text (TCP prompt, temperature 0.6) | 429 tok/s | 1,721 tok/s |
+| Creative story (temperature 0.6) | 333 tok/s | 1,521 tok/s |
+| Structured JSON (temperature 0, best case) | 627 tok/s | 2,736 tok/s |
+| Cold 16K prefill / cold 60K first token | 13,860 tok/s / 4.41 s | |
+
+**2026-11-21 (FP4-Local on upstream vLLM `8586ccb` + patches, padded MoE; details in [`pc2/fast-2026-11/`](pc2/fast-2026-11/)):**
 
 | Metric | Value |
 |---|---|

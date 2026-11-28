@@ -1,0 +1,68 @@
+diff -ru a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
+@@ -498,18 +498,27 @@
+     (128, 4, 4, 8, False): 255,
+     (128, 4, 8, 4, False): 255,
+ }
++if __import__("os").environ.get("B12X_K32_TILES"):
++    # NOPAD experiment: unmeasured K=32 tiles use the architectural cap.
++    for _m in (1, 2, 3, 4):
++        for _m8 in (True, False):
++            _W4A16_REGS_SM121.setdefault((256, _m, 32, 2, _m8), 255)
++            _W4A16_REGS_SM121.setdefault((128, _m, 16, 2, _m8), 255)
+ # Unmeasured specializations fall back to the packed table (a conservative
+ # upper bound).
++import os as _os
++# NOPAD experiment: K=32 tiles (last resort) so K%64 != 0 shards (e.g. I=160) fit.
++_K32_TILES = ((32, 512, 256), (32, 256, 128)) if _os.environ.get("B12X_K32_TILES") else ()
+ _SMALL_BATCH_TILE_CONFIGS = (
+     (128, 128, 256),
+     (64, 128, 128),
+     (128, 64, 128),
+-)
++) + _K32_TILES
+ _LARGE_BATCH_TILE_CONFIGS = (
+     (64, 256, 256),
+     (64, 128, 128),
+     (128, 64, 128),
+-)
++) + _K32_TILES
+ 
+ 
+ def _covering_count(total: int, quantum: int) -> int:
+@@ -871,7 +880,8 @@
+     if (
+         int(tile_n) < 64
+         or int(cta_threads) < 128
+-        or (int(tile_k) < 64 and not wide_n_fc2_tile)
++        or (int(tile_k) < 64 and not wide_n_fc2_tile
++            and not (_K32_TILES and int(tile_k) == 32))
+     ):
+         return False
+     smem_bytes = _shared_memory_footprint(
+diff -ru a/vllm/model_executor/layers/quantization/utils/b12x_moe.py b/vllm/model_executor/layers/quantization/utils/b12x_moe.py
+--- a/vllm/model_executor/layers/quantization/utils/b12x_moe.py
++++ b/vllm/model_executor/layers/quantization/utils/b12x_moe.py
+@@ -30,7 +30,8 @@
+     if w2_scale.size(2) * 16 != half_size:
+         raise ValueError("w2 scale shape does not match gated w13")
+ 
+-    half_pad_size = round_up(half_size, 64) - half_size
++    import os
++    half_pad_size = round_up(half_size, int(os.environ.get("NOPAD_ALIGN", "64"))) - half_size
+     if half_pad_size == 0:
+         return w13, w13_scale, w2, w2_scale
+ 
+@@ -97,8 +98,9 @@
+ 
+     w13_scale = swizzle_blockscale(w13_scale)
+     pad_size = w13_scale.size(1) - w13.size(1)
+-    if pad_size > 0:
+-        if is_act_and_mul:
++    import os
++    if pad_size > 0 and not (is_act_and_mul and os.environ.get("NOPAD_ALIGN")):
++        if is_act_and_mul and os.environ.get("NOPAD_ALIGN") is None:
+             raise RuntimeError("gated NVFP4 MoE padding must precede scale swizzling")
+         w13 = F.pad(w13, (0, 0, 0, pad_size))
+         w2 = F.pad(w2, (0, pad_size // 2, 0, 0))
