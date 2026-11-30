@@ -8,7 +8,7 @@ The padding costs 3.23 GiB per card, and the extra zero columns are read on ever
 
 - vLLM: the alignment comes from `NOPAD_ALIGN` (default 64, unchanged behaviour). With it set, the "padding must precede scale swizzling" check is skipped.
 - FlashInfer: with `B12X_K32_TILES=1`, two tile shapes with K = 32, (32, 512, 256) and (32, 256, 128), are added as a last resort and allowed by the fit check. Their register counts are set to the architectural cap (255). They are not tuned.
-- FlashInfer (added 2026-11-29): the activation shared-memory swizzle is kept inside one row, which the K = 32 tiles need. See the correction below.
+- FlashInfer (added 2026-11-29): the activation shared-memory swizzle is kept inside one row, which the K = 32 tiles need. See the correction below. Submitted upstream as [flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147) (open).
 
 Both feature changes are off unless the environment variables are set. The swizzle change is a no-op for K ≥ 64 tiles.
 
@@ -112,4 +112,4 @@ End to end, same serving config as the clean A/B above (padded and the N-tail bu
 
 With the FC1 N tail, not padding is no longer a trade-off in this config: decode keeps the K = 32 gain, prefill is slightly faster than padded, and each card keeps 4 GB more free memory.
 
-The FC1 N tail is not in `nopad.diff` yet.
+The FC1 N tail is not in `nopad.diff` yet. It and the K = 32 tiles are prepared as a follow-up FlashInfer PR on top of #10147. Production has run the fixed version (without the N tail) since 11-29.

@@ -25,14 +25,28 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
 | `pc2/bench-2026-11-28/` | Speed tests of the 11-28 production config (quick/normal scripts), why the older pages' numbers differ |
-| `pc2/nopad-2026-11-28/` | Patch removing the b12x W4A16 MoE padding (160 → 192 per rank): diff, alternated A/B (+6.2% single, +5.7% 8-way, 3.9 GB freed per card) |
+| `pc2/nopad-2026-11-28/` | Patch removing the b12x W4A16 MoE padding (160 → 192 per rank): diff, A/B, and the prefill bug in the first version with its fix ([flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147)). With the fix and an FC1 N tail: +5.1% single, +8.1% 8-way, 4 GB freed per card |
 | `pc2/fast-2026-11/` | **FP4-Local speed-up (2026-11-21)**: per-change A/B table, current launch script, reproducible patch build (4 unmerged upstream PRs + a KV-offload fix), probe/offload-check tools, all raw results |
 | `pc2/launch-r10.sh` | Earlier NVFP4 launch config on the r10 community image (YaRN 524K corrected, `--max-num-seqs` matched to CUDA-graph capture boundary) |
 | `strata/` | Cross-rig comparison records |
 
+## Upstream work from this setup
+
+Bugs and slowdowns we hit while serving this model, sent upstream (all open as of 2026-11-29):
+
+- [vllm#70698](https://github.com/vllm-project/vllm/pull/70698): allow `expandable_segments` with `SimpleCPUOffloadConnector` (our OOM fix, in service since 11-21)
+- [vllm#70703](https://github.com/vllm-project/vllm/pull/70703): keep FlashInfer's CP prefill route for GDN (cold 60K TTFT -3.3% on 4x RTX 5090)
+- [vllm#70709](https://github.com/vllm-project/vllm/pull/70709): fall back from a forced `--linear-backend` for the FP8 draft `lm_head` (issue [#70671](https://github.com/vllm-project/vllm/issues/70671))
+- [vllm#70616](https://github.com/vllm-project/vllm/pull/70616): fall back per layer when a forced `--linear-backend` cannot run an NVFP4 shape
+- [vllm#70613](https://github.com/vllm-project/vllm/pull/70613): name the layer in the NVFP4 in-features alignment error (issue [#70607](https://github.com/vllm-project/vllm/issues/70607))
+- [vllm#70617](https://github.com/vllm-project/vllm/pull/70617): warn when a top-level `hf_overrides` key only exists in `text_config`
+- [flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147): keep the b12x W4A16 activation swizzle inside one row for tile_k = 32 (found with the no-padding patch)
+
 ## Headline results (all reproducible with these scripts)
 
 **Current (2026-11-28, FP4-Local on upstream vLLM `8586ccb` + 17 patched files, no MoE padding; scripts and config in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm), raw results in [`pc2/bench-2026-11-28/`](pc2/bench-2026-11-28/)):**
+
+Measured with the first no-padding patch, which had a prefill correctness bug fixed on 11-29 (see [`pc2/nopad-2026-11-28/`](pc2/nopad-2026-11-28/)). Speed with the fix is within noise of these numbers.
 
 | Metric | Single stream | 8-way |
 |---|---|---|

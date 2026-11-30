@@ -51,7 +51,7 @@ Workload: one long-context agent, sessions up to the full 524K context, resumed 
 
 ## What we got wrong on 11-21
 
-- *"Draft LM head FP8: no SM120 kernel, won't start."* The real reason is narrower: with `--linear-backend b12x`, the only FP8 candidate is b12x's tensor-scaled kernel, which needs static per-tensor activation scales, while the FP8 draft head quantizes activations per token. With automatic selection for FP8 (`--kernel-config '{"linear_backend_per_quant": {"fp8_w8a8": "auto"}}'`) the head gets CUTLASS FP8, and that kernel is correct on SM120 at this head's shapes in our unit tests. On a newer nightly with a fix for this (our upstream patch) and #66277, the FP8 head serves at 307 tok/s single stream with acceptance length 2.74, against 305 tok/s and 2.82 for the NVFP4 head on the same image. That is no reason to switch, so we stay on NVFP4.
+- *"Draft LM head FP8: no SM120 kernel, won't start."* The real reason is narrower: with `--linear-backend b12x`, the only FP8 candidate is b12x's tensor-scaled kernel, which needs static per-tensor activation scales, while the FP8 draft head quantizes activations per token. With automatic selection for FP8 (`--kernel-config '{"linear_backend_per_quant": {"fp8_w8a8": "auto"}}'`) the head gets CUTLASS FP8, and that kernel is correct on SM120 at this head's shapes in our unit tests. On a newer nightly with our fix for this ([vllm#70709](https://github.com/vllm-project/vllm/pull/70709), for issue [#70671](https://github.com/vllm-project/vllm/issues/70671)) and #66277, the FP8 head serves at 307 tok/s single stream with acceptance length 2.74, against 305 tok/s and 2.82 for the NVFP4 head on the same image. That is no reason to switch, so we stay on NVFP4.
 - The page said three unmerged PRs; it is four (#66277 and the three-PR #68472–#68474 stack).
 - Batch-sharded sampling: −2.8% single / +4.8% 8-way on its own, and +0.9% 8-way once the NVFP4 draft head was in. Still not used.
 - The draft-head gain (+1.2% single, +2.4% 8-way) is relative to the average of the two u6 runs (373 / 1,343).
@@ -78,7 +78,7 @@ Speed matches 11-21 (379 / 1,375 / 4.65 s) within noise.
 **Two candidate changes, tested alternately against the recipe** (both went into production the same day, see below):
 
 - The load-ordering fix for the CPU tier (our upstream patch for vllm#59768): single stream 381.4 / 378.0, 8-way 1,414 / 1,400 tok/s, TTFT unchanged. There is no measurable cost. Over 25 trials per build, output after a CPU-tier hit matches the GPU-hit output exactly in about a third of the trials on both builds (MTP with probabilistic draft sampling makes exact equality unstable here), and every answer is correct.
-- vllm#62409, which sizes the M-RoPE cache for the served window. **Correction (11-28):** we first wrote that without it, positions past 262,144 fall outside the cos/sin cache. That is wrong for this model. With YaRN, the cache is built with `max_position_embeddings × factor` rows, so it already has 524,288 rows and covers the whole 524K window. With #62409 the cache becomes max(262,144, 524,288) × 2 = 1,048,576 rows, twice what is needed (about 64 MiB more). This is why we saw no quality difference: needle retrieval passes 9/9 on both builds, and a position-sensitive test (8 marked events in a 460K-token prompt, asked for their order) is exactly right on both, also with every event past position 280K. #62409 brings no benefit on this setup; we will drop it at the next production change.
+- vllm#62409, which sizes the M-RoPE cache for the served window. **Correction (11-28):** we first wrote that without it, positions past 262,144 fall outside the cos/sin cache. That is wrong for this model. With YaRN, the cache is built with `max_position_embeddings × factor` rows, so it already has 524,288 rows and covers the whole 524K window. With #62409 the cache becomes max(262,144, 524,288) × 2 = 1,048,576 rows, twice what is needed (about 64 MiB more). This is why we saw no quality difference: needle retrieval passes 9/9 on both builds, and a position-sensitive test (8 marked events in a 460K-token prompt, asked for their order) is exactly right on both, also with every event past position 280K. #62409 brings no benefit on this setup. It was dropped from production on 11-29.
 
 **#66277 is still needed on the newest nightly.** On 5aea305 (2026-11-26) with `--linear-backend b12x` and MTP, the server crashes on its first request. The same command with #66277's two files added serves normally. The `… was not prepared before its first use` log lines are not a sign of this: the nightly logs the same number of them with and without #66277.
 
@@ -112,12 +112,13 @@ Correctness is the same (needle 9/9, CPU-tier hits correct, vision, math and too
 |---|---|
 | #66277 (b12x kernels after CUDA-graph capture) | open; in service since 11-21 |
 | #68472–#68474 (phase-split MXFP8 activations) | open; in service since 11-21 |
-| `expandable_segments` with `SimpleCPUOffloadConnector` (vllm#42405) | narrower patch prepared |
+| `expandable_segments` with `SimpleCPUOffloadConnector` (vllm#42405) | our PR [vllm#70698](https://github.com/vllm-project/vllm/pull/70698), open since 11-29. In service as a local patch since 11-21 |
 | SimpleCPUOffload load ordering (vllm#59768) | fix prepared and tested; in service since 11-27 |
-| NVFP4 shape checks with `--linear-backend b12x` | fix prepared and tested |
-| Clearer NVFP4 alignment error for TP-sharded vision encoders | fix prepared and tested |
-| Warning for top-level `hf_overrides` on composite configs | fix prepared and tested |
-| #62409 (M-RoPE cache sized for the served window) | open; in service since 11-27. Correction (11-28): not needed with YaRN (the cache already covers 524K) and it doubles the cache; to be dropped |
+| NVFP4 shape checks with `--linear-backend b12x` | our PR [vllm#70616](https://github.com/vllm-project/vllm/pull/70616), open since 11-29 |
+| Clearer NVFP4 alignment error for TP-sharded vision encoders | our PR [vllm#70613](https://github.com/vllm-project/vllm/pull/70613) (issue [#70607](https://github.com/vllm-project/vllm/issues/70607)), open since 11-29 |
+| Warning for top-level `hf_overrides` on composite configs | our PR [vllm#70617](https://github.com/vllm-project/vllm/pull/70617), open since 11-29 |
+| FP8 draft `lm_head` with `--linear-backend b12x` | issue [#70671](https://github.com/vllm-project/vllm/issues/70671), our PR [vllm#70709](https://github.com/vllm-project/vllm/pull/70709), open since 11-29. Production keeps the NVFP4 head |
+| #62409 (M-RoPE cache sized for the served window) | open. In service from 11-27. Correction (11-28): not needed with YaRN (the cache already covers 524K) and it doubles the cache. Dropped from production on 11-29 |
 
 ## Risks we are carrying
 
