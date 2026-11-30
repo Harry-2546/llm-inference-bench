@@ -78,7 +78,7 @@ Speed matches 11-21 (379 / 1,375 / 4.65 s) within noise.
 **Two candidate changes, tested alternately against the recipe** (both went into production the same day, see below):
 
 - The load-ordering fix for the CPU tier (our upstream patch for vllm#59768): single stream 381.4 / 378.0, 8-way 1,414 / 1,400 tok/s, TTFT unchanged. There is no measurable cost. Over 25 trials per build, output after a CPU-tier hit matches the GPU-hit output exactly in about a third of the trials on both builds (MTP with probabilistic draft sampling makes exact equality unstable here), and every answer is correct.
-- vllm#62409, which sizes the M-RoPE cache for the served window. Without it, positions past 262,144 on our setup fall outside the cos/sin cache (only half of the 524K window is covered). We could not see a quality effect. Needle retrieval passes 9/9 with and without the fix. A position-sensitive test (put 8 marked events in a 460K-token prompt, ask for their order) is exactly right on both builds, also when every event sits past position 280K. The model is unusually tolerant: only 12 of 48 layers use rope, on a quarter of each head's dimensions. The fix costs nothing measurable, and reading past the end of a buffer is not something to leave in.
+- vllm#62409, which sizes the M-RoPE cache for the served window. **Correction (11-28):** we first wrote that without it, positions past 262,144 fall outside the cos/sin cache. That is wrong for this model. With YaRN, the cache is built with `max_position_embeddings × factor` rows, so it already has 524,288 rows and covers the whole 524K window. With #62409 the cache becomes max(262,144, 524,288) × 2 = 1,048,576 rows, twice what is needed (about 64 MiB more). This is why we saw no quality difference: needle retrieval passes 9/9 on both builds, and a position-sensitive test (8 marked events in a 460K-token prompt, asked for their order) is exactly right on both, also with every event past position 280K. #62409 brings no benefit on this setup; we will drop it at the next production change.
 
 **#66277 is still needed on the newest nightly.** On 5aea305 (2026-11-26) with `--linear-backend b12x` and MTP, the server crashes on its first request. The same command with #66277's two files added serves normally. The `… was not prepared before its first use` log lines are not a sign of this: the nightly logs the same number of them with and without #66277.
 
@@ -117,7 +117,7 @@ Correctness is the same (needle 9/9, CPU-tier hits correct, vision, math and too
 | NVFP4 shape checks with `--linear-backend b12x` | fix prepared and tested |
 | Clearer NVFP4 alignment error for TP-sharded vision encoders | fix prepared and tested |
 | Warning for top-level `hf_overrides` on composite configs | fix prepared and tested |
-| #62409 (M-RoPE cache sized for the served window) | open; tested on 11-27, no measurable effect on this model; in service since 11-27 |
+| #62409 (M-RoPE cache sized for the served window) | open; in service since 11-27. Correction (11-28): not needed with YaRN (the cache already covers 524K) and it doubles the cache; to be dropped |
 
 ## Risks we are carrying
 

@@ -41,6 +41,20 @@ diff -ru a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py b/fl
      ):
          return False
      smem_bytes = _shared_memory_footprint(
+@@ -1762,8 +1772,12 @@
+     @cute.jit
+     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
+         row = i // Int32(self.a_gl_rd_delta_o)
++        # The XOR swizzle must stay inside one A row (a_gl_rd_delta_o int4s).
++        # tile_k=32 has only 4 int4 per row: a row & 7 mask maps row 8j+7 onto
++        # row 8j+8 and row 16j+15 into the next pipeline stage.
++        swizzle_mask = min(7, self.a_gl_rd_delta_o - 1)
+         return Int32(self.a_gl_rd_delta_o) * row + (
+-            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(7))
++            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(swizzle_mask))
+         )
+ 
+     @cute.jit
 diff -ru a/vllm/model_executor/layers/quantization/utils/b12x_moe.py b/vllm/model_executor/layers/quantization/utils/b12x_moe.py
 --- a/vllm/model_executor/layers/quantization/utils/b12x_moe.py
 +++ b/vllm/model_executor/layers/quantization/utils/b12x_moe.py
