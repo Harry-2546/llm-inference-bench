@@ -1,6 +1,6 @@
 # llm-inference-bench
 
-Reproducible benchmark harnesses and measurement discipline for multi-GPU LLM serving — developed on a 4×RTX 5090 rig (PEX88096 switch, vLLM TP4 (+EP on r10), Qwen3.8-Flash-Next NVFP4 / FP4-Local, MTP speculative decoding; see companion repos [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) for the serving recipe and [`quad-rtx5090-inference-server`](https://github.com/Harry-2546/quad-rtx5090-inference-server) for the hardware).
+Reproducible benchmark harnesses and measurement discipline for multi-GPU LLM serving — developed on a 4×RTX 5090 rig (PEX88096 switch, vLLM TP4 (+EP on r10), Qwen3.8-Flash-Next NVFP4 / FP4-Local, MTP speculative decoding; see companion repos [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) for the serving recipe and [`rtx-5090-p2p-pex88096-consumer-platform`](https://github.com/Harry-2546/rtx-5090-p2p-pex88096-consumer-platform) for the hardware).
 
 These are the tools behind every performance number I publish. The point of this repo is less the scripts and more the **rules they enforce**.
 
