@@ -1,8 +1,8 @@
-# FP4-Local serving recipe and production record (2026-11-27)
+# Serving recipe and production record (2026-11-27)
 
 Follow-up to [`../fast-2026-11/`](../fast-2026-11/) (the 2026-11-21 speed run). This page covers what has been in service since then: the recipe as it runs today, about 15,400 production requests, two incidents, what we changed, a night of re-verification on the same rig, the changes that followed, and a test of the newest nightly.
 
-Rig: 4× RTX 5090 32 GB (SM120) behind a PCIe Gen4 switch, no NVLink, driver 610.57.04, 128 GB host RAM. Model: the FP4-Local checkpoint of Qwen3.8-Flash-Next, with the vision tower swapped back to BF16 (see `../fast-2026-11/tools/mk_bf16vis.py`).
+Rig: 4× RTX 5090 32 GB (SM120) behind a PCIe Gen4 switch, no NVLink, driver 610.57.04, 128 GB host RAM. Model: a Qwen3.8-Flash-Next NVFP4 checkpoint in the FP4-Local format (the 11-21 speed run used NVIDIA's FP4-Local itself), with the vision tower swapped back to BF16 (see `../fast-2026-11/tools/mk_bf16vis.py`).
 
 ## The recipe
 

@@ -57,7 +57,7 @@ Bugs and slowdowns we hit while serving this model, sent upstream (all open as o
 | quick.py single / 8-way peak (structured text, high acceptance) | 681 / 2800 tok/s (K=4: 761 / 3012) |
 
 
-**Current (2026-11-28, FP4-Local on upstream vLLM `8586ccb` + 17 patched files, no MoE padding; scripts and config in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm), raw results in [`pc2/bench-2026-11-28/`](pc2/bench-2026-11-28/)):**
+**2026-11-28 (NVFP4 checkpoint in the FP4-Local format, on upstream vLLM `8586ccb` + 17 patched files, no MoE padding; scripts and config in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm), raw results in [`pc2/bench-2026-11-28/`](pc2/bench-2026-11-28/)):**
 
 Measured with the first no-padding patch, which had a prefill correctness bug fixed on 11-29 (see [`pc2/nopad-2026-11-28/`](pc2/nopad-2026-11-28/)). Speed with the fix is within noise of these numbers.
 

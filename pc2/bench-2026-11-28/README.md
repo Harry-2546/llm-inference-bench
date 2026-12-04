@@ -2,7 +2,7 @@
 
 Scripts: [`qwen3.8-flash-next-rtx5090-vllm/bench`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm/tree/master/bench) (`quick.py`, `normal.py`, `compare.py`). Raw output: [`results.jsonl`](results.jsonl), one line per run.
 
-Config: FP4-Local (BF16 vision tower) on vLLM nightly `8586ccb` with the 17 files listed in that repo's RECIPE, no MoE padding, prefill CUDA graphs every 128 tokens up to 2048, KV 6.5e9 bytes per card.
+Config: NVFP4 checkpoint in the FP4-Local format (BF16 vision tower) on vLLM nightly `8586ccb` with the 17 files listed in that repo's RECIPE, no MoE padding, prefill CUDA graphs every 128 tokens up to 2048, KV 6.5e9 bytes per card.
 
 | Item | tok/s | Acceptance length | Acceptance rate |
 |---|---|---|---|
