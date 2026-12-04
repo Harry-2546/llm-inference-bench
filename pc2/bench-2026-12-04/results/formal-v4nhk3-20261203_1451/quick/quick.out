@@ -1,0 +1,7 @@
+quick hermes-formal-12031451 on   free MiB [1009, 997, 997, 1061]
+  single_peak: {"tok_s": 681.6, "runs": [681.4, 681.9], "tokens": 7230, "accept_len": 3.93, "accept_pct": 97.7, "clk": [3067, 3067, 3067, 3067]}
+  c8_peak: {"tok_s": 2858, "runs": [2831, 2884], "accept_len": 3.86, "accept_pct": 95.4, "clk": [3067, 3067, 3067, 3067]}
+  prefill16k: {"tok_s": 14306, "runs": [14275, 14337], "tokens": 16413, "clk": [3037, 3045, 3030, 3037]}
+
+== hermes-formal-12031451: single peak 681.6  |  8-way peak 2858  |  prefill 16K 14306 tok/s
+saved -> ~/evals/bench/results.jsonl

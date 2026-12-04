@@ -14,6 +14,7 @@ These are the tools behind every performance number I publish. The point of this
 6. **Locked-clock sweeps to attribute bottlenecks**, e.g. step time `T ≈ 19.5/f(GHz) + 1.8 ms` → single-stream decode was ~78% core-frequency-bound; PCIe uplink averaged only ~1.3 GB/s per card.
 7. **Measure the noise before using a small threshold.** The same config measured twice gave 8-way results 4% apart; 1% decisions need alternated repeats, not one run per arm.
 8. **Don't test a cache tier for exact output equality.** At temperature 0, a full prefill and a GPU prefix hit already differ by a word or two (different kernel paths); judge a CPU-tier hit against that baseline difference.
+9. **Agent-workload acceptance needs big samples or picked calls.** With sampling on, one call accepts 0.5–2.8 tokens per step at random, and seeds don't make outputs repeat. A 15-call mini (cv about 9%) once pointed the wrong way on the MTP draft count. 120-call single-stream rounds repeat within 0.2%. A 24-call set of calls that always hit their output cap gets to about 3% in 5 minutes. Pair A/B runs by request.
 
 ## Contents
 
@@ -24,6 +25,8 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/bt/cfg*.json` | Basalt C++ engine configs (2-GPU partitions) |
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
+| `pc2/bench-2026-12-04/` | **Decode bottleneck work (12-03/04)**: step-time breakdown, about 30 configs and upstream PRs tested against an agent-workload replay, MTP K=3 vs K=4 (paired), why short benchmarks mislead on acceptance and the 24-call mini2, raw results |
+| `pc2/recipe-2026-12-04/` | **Current production recipe**: nightly `1b7ddf0ef7` + ported patches + SM120 HC small-M dispatch, MTP K=3, launch scripts and diffs |
 | `pc2/bench-2026-11-28/` | Speed tests of the 11-28 production config (quick/normal scripts), why the older pages' numbers differ |
 | `pc2/nopad-2026-11-28/` | Patch removing the b12x W4A16 MoE padding (160 → 192 per rank): diff, A/B, and the prefill bug in the first version with its fix ([flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147)). With the fix and an FC1 N tail: +5.1% single, +8.1% 8-way, 4 GB freed per card |
 | `pc2/fast-2026-11/` | **FP4-Local speed-up (2026-11-21)**: per-change A/B table, current launch script, reproducible patch build (4 unmerged upstream PRs + a KV-offload fix), probe/offload-check tools, all raw results |
@@ -43,6 +46,16 @@ Bugs and slowdowns we hit while serving this model, sent upstream (all open as o
 - [flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147): keep the b12x W4A16 activation swizzle inside one row for tile_k = 32 (found with the no-padding patch)
 
 ## Headline results (all reproducible with these scripts)
+
+**Current (2026-12-04, nightly `1b7ddf0ef7` + ported patches + SM120 HC dispatch, MTP K=3; recipe in [`pc2/recipe-2026-12-04/`](pc2/recipe-2026-12-04/), tests in [`pc2/bench-2026-12-04/`](pc2/bench-2026-12-04/)):**
+
+| Metric | Value |
+|---|---|
+| Decode step at 2K / 32K / 100K context | 5.91 / 5.96 / 6.09 ms (11-28: 6.83 / 6.89 / 6.99) |
+| Agent-workload single-stream decode (120-call rounds, warm) | 369.9 tok/s synthetic shape, 385.4 tok/s real skeletons |
+| K=3 vs K=4 on the same image, 240 paired calls | +6.0% (95% CI +2.4% to +10.0%) |
+| quick.py single / 8-way peak (structured text, high acceptance) | 681 / 2800 tok/s (K=4: 761 / 3012) |
+
 
 **Current (2026-11-28, FP4-Local on upstream vLLM `8586ccb` + 17 patched files, no MoE padding; scripts and config in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm), raw results in [`pc2/bench-2026-11-28/`](pc2/bench-2026-11-28/)):**
 

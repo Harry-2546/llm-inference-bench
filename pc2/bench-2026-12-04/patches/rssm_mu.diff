@@ -1,0 +1,30 @@
+--- a/vllm/v1/worker/mamba_utils.py
++++ b/vllm/v1/worker/mamba_utils.py
+@@ -947,6 +947,7 @@
+         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
+             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
+             mixers: list[Any] = []
++            has_baseline_layer = False  # local test patch: check per group
+             layer_names = kv_cache_group.layer_names
+             for layer_name in layer_names:
+                 mamba_spec = _get_mamba_spec_for_layer(kv_cache_group, layer_name)
+@@ -1050,6 +1051,10 @@
+                     self.state_group_indices[idx] = group_local_idx
+                     idx += 1
+ 
++            if mixers and has_baseline_layer:
++                raise ValueError(
++                    "mixed ReplaySSM tracker and baseline Mamba layers in one group"
++                )
+             if mixers:
+                 replayssm_groups.append(
+                     (
+@@ -1060,7 +1065,7 @@
+                 )
+ 
+         assert idx == self.num_states
+-        if replayssm_groups and has_baseline_layer:
++        if False:  # local test patch: replaced by the per-group check
+             raise ValueError(
+                 "mixed ReplaySSM tracker and baseline Mamba layers are unsupported"
+             )

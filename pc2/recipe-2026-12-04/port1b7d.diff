@@ -1,0 +1,1228 @@
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
+@@ -498,18 +498,27 @@
+     (128, 4, 4, 8, False): 255,
+     (128, 4, 8, 4, False): 255,
+ }
++if __import__("os").environ.get("B12X_K32_TILES"):
++    # NOPAD experiment: unmeasured K=32 tiles use the architectural cap.
++    for _m in (1, 2, 3, 4):
++        for _m8 in (True, False):
++            _W4A16_REGS_SM121.setdefault((256, _m, 32, 2, _m8), 255)
++            _W4A16_REGS_SM121.setdefault((128, _m, 16, 2, _m8), 255)
+ # Unmeasured specializations fall back to the packed table (a conservative
+ # upper bound).
++import os as _os
++# NOPAD experiment: K=32 tiles (last resort) so K%64 != 0 shards (e.g. I=160) fit.
++_K32_TILES = ((32, 512, 256), (32, 256, 128)) if _os.environ.get("B12X_K32_TILES") else ()
+ _SMALL_BATCH_TILE_CONFIGS = (
+     (128, 128, 256),
+     (64, 128, 128),
+     (128, 64, 128),
+-)
++) + _K32_TILES
+ _LARGE_BATCH_TILE_CONFIGS = (
+     (64, 256, 256),
+     (64, 128, 128),
+     (128, 64, 128),
+-)
++) + _K32_TILES
+ 
+ 
+ def _covering_count(total: int, quantum: int) -> int:
+@@ -871,7 +880,8 @@
+     if (
+         int(tile_n) < 64
+         or int(cta_threads) < 128
+-        or (int(tile_k) < 64 and not wide_n_fc2_tile)
++        or (int(tile_k) < 64 and not wide_n_fc2_tile
++            and not (_K32_TILES and int(tile_k) == 32))
+     ):
+         return False
+     smem_bytes = _shared_memory_footprint(
+@@ -1762,8 +1772,12 @@
+     @cute.jit
+     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
+         row = i // Int32(self.a_gl_rd_delta_o)
++        # The XOR swizzle must stay inside one A row (a_gl_rd_delta_o int4s).
++        # tile_k=32 has only 4 int4 per row: a row & 7 mask maps row 8j+7 onto
++        # row 8j+8 and row 16j+15 into the next pipeline stage.
++        swizzle_mask = min(7, self.a_gl_rd_delta_o - 1)
+         return Int32(self.a_gl_rd_delta_o) * row + (
+-            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(7))
++            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(swizzle_mask))
+         )
+ 
+     @cute.jit
+--- a/vllm/config/quantization.py
++++ b/vllm/config/quantization.py
+@@ -6,7 +6,7 @@
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from dataclasses import field
+-from typing import Annotated, Any, cast
++from typing import Annotated, Any, Literal, cast
+ 
+ import regex as re
+ from pydantic import (
+@@ -36,6 +36,7 @@
+     kMxfp4Static,
+     kMxfp8Dynamic,
+     kMxfp8Static,
++    kNvfp4DynamicTensor,
+     kNvfp4DynamicToken,
+     kNvfp4Static,
+ )
+@@ -84,6 +85,14 @@
+         ) from None
+ 
+ 
++# Activation keys of PhaseSpec formats; None is unquantized.
++_PHASE_ACTIVATION_KEYS: dict[str, QuantKey | None] = {
++    "unquantized": None,
++    "nvfp4": kNvfp4DynamicTensor,
++    "mxfp8": kMxfp8Dynamic,
++}
++
++
+ # Stop pydantic from introspecting QuantKey: it transitively contains a
+ # NamedTuple with `ClassVar[GroupShape]` declarations that pydantic refuses.
+ QuantKeyField = Annotated[
+@@ -108,6 +117,76 @@
+ 
+ 
+ @config
++class PhaseSpec:
++    """Activation formats for decode and prefill, served from one weight copy.
++
++    A linear call with at most `max_decode_tokens` input rows (normally the
++    tokens scheduled in the step, after CUDA graph padding) uses `decode`;
++    larger calls use `prefill`. The two may differ in precision but not in
++    quantized format: a phase applies to NVFP4 linears when it uses "nvfp4" or
++    only "unquantized", and to MXFP8 linears when it uses "mxfp8" or only
++    "unquantized".
++    """
++
++    prefill: Literal["unquantized", "nvfp4", "mxfp8"] | None = None
++    """Activations of large calls (required)."""
++
++    decode: Literal["unquantized", "nvfp4", "mxfp8"] = "unquantized"
++    """Activations of small calls: "unquantized" (default) keeps the model
++    dtype."""
++
++    max_decode_tokens: int | None = Field(default=None, ge=1)
++    """Largest call, in rows, that uses `decode`. Required when `decode` and
++    `prefill` differ."""
++
++    scale: Literal["dynamic_tensor"] | None = None
++    """Global scale of NVFP4 activations: "dynamic_tensor", the default with
++    "nvfp4", shares one scale per call, computed from the absolute maximum of
++    its rows. MXFP8 activations only have per-block scales; leave it unset."""
++
++    @model_validator(mode="after")
++    def _validate_formats(self) -> "PhaseSpec":
++        if self.prefill is None:
++            raise ValueError("phase.prefill is required")
++        if self.decode != self.prefill and self.max_decode_tokens is None:
++            raise ValueError(
++                "phase.max_decode_tokens is required when decode and prefill differ"
++            )
++        quantized = {self.decode, self.prefill} - {"unquantized"}
++        if len(quantized) > 1:
++            raise ValueError(
++                f"phase.decode={self.decode} and phase.prefill={self.prefill} "
++                "need two weight copies; use one quantized format or unquantized"
++            )
++        if "nvfp4" in quantized:
++            self.scale = self.scale or "dynamic_tensor"
++        elif self.scale is not None:
++            raise ValueError("phase.scale only applies to nvfp4 activations")
++        return self
++
++    @property
++    def quantized_format(self) -> str | None:
++        """The quantized activation format the phase uses, if any."""
++        return next(
++            (f for f in (self.decode, self.prefill) if f != "unquantized"), None
++        )
++
++    def activation_modes(self) -> tuple[QuantKey | None, QuantKey | None]:
++        """(decode, prefill) activation keys; None is unquantized."""
++        assert self.prefill is not None
++        return (
++            _PHASE_ACTIVATION_KEYS[self.decode],
++            _PHASE_ACTIVATION_KEYS[self.prefill],
++        )
++
++    def __str__(self) -> str:
++        return (
++            f"decode={self.decode}, prefill={self.prefill}, "
++            f"max_decode_tokens={self.max_decode_tokens}, scale={self.scale}"
++        )
++
++
++@config
+ class QuantSpec:
+     """Quantization spec for one layer kind (linear or MoE).
+ 
+@@ -130,6 +209,11 @@
+     unchanged up to quantization error, which the rotation shrinks by spreading
+     outliers across each block. Linear layers only; validated with MXFP4."""
+ 
++    phase: PhaseSpec | None = None
++    """Separate decode and prefill activation formats for one weight copy.
++    Linear only; mutually exclusive with `activation`. Online-quantized linears
++    only support it with MXFP8 weights."""
++
+     fields_set: frozenset[str] = field(init=False, repr=False, compare=False)
+     """Names explicitly provided when constructing this spec."""
+ 
+@@ -158,6 +242,10 @@
+         # `None` means "no rotation", so a set size is always explicit.
+         if self.hadamard_size is not None:
+             fields_set.add("hadamard_size")
++        if self.phase is not None:
++            if self.activation is not None:
++                raise ValueError("phase and activation are mutually exclusive")
++            fields_set.add("phase")
+         self.fields_set = frozenset(fields_set)
+ 
+     def __str__(self) -> str:
+@@ -247,6 +335,11 @@
+                     f"targets[{pattern}] must be an online shorthand name or "
+                     f"a quantization spec, got {type(target).__name__}"
+                 )
++            if isinstance(target, QuantSpec) and target.phase is not None:
++                raise ValueError(
++                    f"targets[{pattern}].phase is not supported; set it in "
++                    "quantization_config.linear.phase"
++                )
+             if pattern.startswith("re:"):
+                 try:
+                     re.compile(pattern[3:])
+@@ -258,6 +351,12 @@
+         return targets
+ 
+     @model_validator(mode="after")
++    def _validate_moe_phase(self) -> "QuantizationConfigArgs":
++        if self.moe is not None and self.moe.phase is not None:
++            raise ValueError("quantization_config.moe.phase is not supported")
++        return self
++
++    @model_validator(mode="after")
+     def _validate_targets_exclusivity(self) -> "QuantizationConfigArgs":
+         if self.targets is None:
+             return self
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1392,6 +1392,11 @@
+             return
+         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+             return
++        # local patch (cf. vllm#42405): SimpleCPUOffloadConnector only copies by
++        # virtual address (cuMemcpyBatchAsync on data_ptr of never-freed KV
++        # tensors) and pins host memory only, so VMM remaps do not affect it.
++        if self.kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector":
++            return
+ 
+         raise ValueError(
+             f"KV connector {self.kv_transfer_config.kv_connector} is "
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -18,6 +18,7 @@
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.config.quantization import PhaseSpec, QuantSpec
+ from vllm.logger import init_logger
+ from vllm.model_executor.kernels.linear.base import (
+     LinearKernel,
+@@ -180,6 +181,11 @@
+ from vllm.model_executor.kernels.linear.nvfp4.pytorch import (
+     TorchNvFp4LinearKernel,
+ )
++from vllm.model_executor.kernels.linear.phase_split import (
++    DualActivationKernel,
++    has_phase_split_layers,
++    maybe_phase_split,
++)
+ from vllm.model_executor.kernels.linear.requantization_source import (
+     FakeFp8LinearKernel,
+     FakeInt8LinearKernel,
+@@ -1131,7 +1137,13 @@
+     )
+     if kernel_cls is not None:
+         logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
+-        return kernel_cls(config)
++        return maybe_phase_split(
++            kernel_cls(config),
++            # Batched (BMM) layers keep their own activations.
++            None if bmm_batch_size is not None else _user_linear_phase("mxfp8"),
++            weight="mxfp8",
++            candidates=_POSSIBLE_MXFP8_KERNELS.get(platform, ()),
++        )
+ 
+     raise ValueError(
+         "Failed to find a kernel that can implement the "
+@@ -1139,6 +1151,20 @@
+     )
+ 
+ 
++def _user_linear_spec() -> QuantSpec | None:
++    """User's quantization_config.linear, or None."""
++    from vllm.config import get_current_vllm_config_or_none
++    from vllm.config.quantization import QuantizationConfigArgs
++
++    config = get_current_vllm_config_or_none()
++    if config is None or config.model_config is None:
++        return None
++    args = config.model_config.quantization_config
++    if not isinstance(args, QuantizationConfigArgs):
++        return None
++    return args.linear
++
++
+ def _user_linear_activation_override() -> QuantKey | None:
+     """User's linear activation override from quantization_config, or None."""
+     from vllm.config import get_current_vllm_config_or_none
+@@ -1155,6 +1181,17 @@
+     return user_activation_override("linear", get_current_vllm_config_or_none())[1]
+ 
+ 
++def _user_linear_phase(weight_format: str | None = None) -> PhaseSpec | None:
++    """User's quantization_config.linear.phase, or None. With
++    `weight_format`, only a phase that applies to such linears: one that
++    uses that activation format or only unquantized activations."""
++    spec = _user_linear_spec()
++    phase = None if spec is None else spec.phase
++    if phase is None or weight_format is None:
++        return phase
++    return phase if phase.quantized_format in (None, weight_format) else None
++
++
+ def _resolve_linear_activation_key(
+     model_activation_key: QuantKey | None,
+ ) -> QuantKey | None:
+@@ -1310,15 +1347,20 @@
+ 
+ 
+ def init_nvfp4_linear_kernel(
+-    use_a16: bool = False, act_dtype: torch.dtype | None = None
++    use_a16: bool = False,
++    act_dtype: torch.dtype | None = None,
++    *,
++    allow_phase_split: bool = True,
+ ) -> NvFp4LinearKernel:
+     """Select and instantiate the best NVFP4 linear kernel for the
+-    current platform.
++    current platform, set up for `quantization_config.linear.phase` when
++    `allow_phase_split`.
+ 
+     Args:
+         use_a16: Weight-only (W4A16) instead of W4A4.
+         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
+             kernels are skipped for FP16 models. None if unknown.
++        allow_phase_split: Apply `quantization_config.linear.phase`.
+ 
+     Returns:
+         The kernel, or a placeholder for requantization sources, which have
+@@ -1328,7 +1370,22 @@
+     # TODO: migrate to oracle base method.
+     if LinearKernelOracle.maybe_skip_for_requantization_source():
+         return FakeNvFp4LinearKernel()
++    kernel = _select_nvfp4_linear_kernel(use_a16, act_dtype)
++    if not allow_phase_split:
++        return kernel
++    return maybe_phase_split(
++        kernel,
++        _user_linear_phase("nvfp4"),
++        weight="nvfp4_w4a16" if use_a16 else "nvfp4_w4a4",
++        candidates=_POSSIBLE_NVFP4_KERNELS.get(current_platform._enum, ())
++        if use_a16
++        else (),
++    )
++
+ 
++def _select_nvfp4_linear_kernel(
++    use_a16: bool, act_dtype: torch.dtype | None
++) -> NvFp4LinearKernel:
+     config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+     a16_kernels = (
+         B12xNvFp4W4A16LinearKernel,
+@@ -1432,6 +1489,44 @@
+     )
+ 
+ 
++def check_linear_phase_served(model: torch.nn.Module) -> None:
++    """Warn if `quantization_config.linear.phase` is set but no loaded layer
++    serves it (e.g. in an unquantized model). It is not an error: a pipeline
++    stage, an encoder-only instance, or a target whose NVFP4 layers are all in
++    its MTP head can legitimately have none. NVFP4 and MXFP8 linears it applies
++    to that cannot serve it already raised at kernel selection; linears in other
++    formats keep their own activations."""
++    phase = _user_linear_phase()
++    if phase is None:
++        return
++    from vllm.model_executor.layers.linear import LinearBase
++
++    # The model may be a drafter whose layers are all unquantized, so any
++    # served layer in the process counts.
++    if not has_phase_split_layers():
++        logger.warning_once(
++            "quantization_config.linear.phase (%s) is set, but no linear layer "
++            "serves it. Only NVFP4 W4A16 and MXFP8 linears on the b12x linear "
++            "backend serve it.",
++            # warning_once caches its arguments, which must be hashable.
++            str(phase),
++        )
++        return
++    # Checkpoint lm_heads in a served format follow the phase too.
++    linears = [
++        m
++        for m in model.modules()
++        if isinstance(m, LinearBase) or hasattr(m, "phase_split_kernel")
++    ]
++    served = sum(hasattr(m, "phase_split_kernel") for m in linears)
++    logger.info_once(
++        "quantization_config.linear.phase serves %d of %d linear layers; the "
++        "others keep their own activations.",
++        served,
++        len(linears),
++    )
++
++
+ def register_linear_kernel(
+     kernel_class: type,
+     platform: PlatformEnum,
+@@ -1492,6 +1587,8 @@
+     "init_fp8_linear_kernel",
+     "init_int8_linear_kernel",
+     "init_nvfp4_linear_kernel",
++    "DualActivationKernel",
++    "check_linear_phase_served",
+     "choose_mp_linear_kernel",
+     "register_linear_kernel",
+     "init_wfp8_a16_linear_kernel",
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -5,14 +5,27 @@
+ 
+ import torch
+ 
++from vllm.model_executor.kernels.linear.phase_split import (
++    ActivationMode,
++    DualActivationKernel,
++)
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     MXFP8_BLOCK_SIZE,
+     MXFP8_SCALE_DTYPE,
+     MXFP8_VALUE_DTYPE,
+ )
++from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+-from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
++from vllm.utils.b12x import (
++    B12xWarmupUnit,
++    b12x_activation_mode,
++    plan_b12x_linear,
++    reuse_packed_weight_storage,
++)
++from vllm.utils.b12x import (
++    get_b12x_blockscaled as _import_b12x_blockscaled,
++)
+ from vllm.utils.b12x import (
+     get_b12x_mxfp8_linear as _import_b12x_mxfp8,
+ )
+@@ -42,8 +55,15 @@
+     return output.view(*output_shape)
+ 
+ 
+-class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
+-    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
++class B12xMxfp8LinearKernel(Mxfp8LinearKernel, DualActivationKernel):
++    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path.
++
++    b12x picks BF16 or MXFP8 activations per call by row count. With a phase,
++    each phase's calls use its activations instead."""
++
++    @classmethod
++    def activation_modes(cls) -> frozenset[ActivationMode]:
++        return frozenset((None, kMxfp8Dynamic))
+ 
+     @classmethod
+     def is_supported(
+@@ -103,6 +123,17 @@
+         replace_parameter(layer, "weight", weight.new_empty((0,)))
+         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
+         layer.b12x_warmup_provider = self
++        if self.phase is not None:
++            blockscaled = _import_b12x_blockscaled()
++            assert blockscaled is not None
++            layer.b12x_mxfp8_plans = plan_b12x_linear(
++                blockscaled,
++                layer.b12x_mxfp8_packed_weight,
++                "mxfp8",
++                self.phase,
++                getattr(layer, "b12x_mxfp8_plans", None),
++            )
++            self.register_phase_layer(layer)
+ 
+     def get_b12x_warmup_unit(
+         self,
+@@ -110,6 +141,8 @@
+         token_counts: tuple[int, ...],
+         output_dtype: torch.dtype,
+     ) -> B12xWarmupUnit:
++        if self.phase is not None:
++            return self._get_phase_warmup_unit(layer, token_counts, output_dtype)
+         packed_weight = layer.b12x_mxfp8_packed_weight
+         device = torch.device(packed_weight.weight.values.device)
+ 
+@@ -142,10 +175,90 @@
+             compile=compile,
+         )
+ 
++    def _get_phase_warmup_unit(
++        self,
++        layer: torch.nn.Module,
++        token_counts: tuple[int, ...],
++        output_dtype: torch.dtype,
++    ) -> B12xWarmupUnit:
++        plans = layer.b12x_mxfp8_plans
++        mode = plans.quantized_mode
++        planned = {m for plan in plans.plans for m in plan.token_counts}
++        prefill_counts = set(plans.plan.token_counts)
++        covered = plans.decode_plan is not None and (
++            plans.cutoff is not None and plans.cutoff >= plans.capacity
++        )
++        packed_weight = layer.b12x_mxfp8_packed_weight
++
++        def compile() -> None:
++            for tokens in sorted(set(token_counts) | planned):
++                source = torch.zeros(
++                    (tokens, int(packed_weight.in_features)),
++                    dtype=output_dtype,
++                    device=packed_weight.weight.values.device,
++                )
++                self.apply_mode(layer, source, mode=mode)
++                if covered and tokens in prefill_counts:
++                    # A cutoff at or above every planned row count leaves
++                    # the A16 prefill plan to calls above it only.
++                    self.apply_mode(layer, source, mode=None)
++
++        return B12xWarmupUnit(
++            name="MXFP8",
++            # Every layer owns a plan that must be prepared before capture.
++            key=(type(self), *(plan.handle for plan in plans.plans), output_dtype),
++            compile=compile,
++        )
++
+     def apply_weights(
+         self,
+         layer: torch.nn.Module,
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
++        if self.phase is None:
++            return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
++        return self.apply_phase(layer, x, bias)
++
++    def apply_mode(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++        *,
++        mode: ActivationMode,
++    ) -> torch.Tensor:
++        if mode is not None and mode != kMxfp8Dynamic:
++            raise ValueError(f"b12x MXFP8 does not support activations {mode}")
++        if x.dtype != torch.bfloat16:
++            # b12x picks the activation mode per call for BF16 sources only.
++            raise ValueError(
++                "quantization_config.linear.phase on b12x MXFP8 requires BF16 "
++                f"activations (--dtype bfloat16), got {x.dtype}"
++            )
++        x_2d = x.reshape(-1, x.shape[-1]).contiguous()
++        # The plans cover every row count the scheduler can send. Vision-encoder
++        # linears can exceed that budget (main's unplanned MXFP8 path accepts
++        # them), so larger inputs run in planned chunks.
++        capacity = layer.b12x_mxfp8_plans.capacity
++        if x_2d.shape[0] <= capacity:
++            output = self._mm(layer, x_2d, mode)
++        else:
++            output = torch.cat([self._mm(layer, c, mode) for c in x_2d.split(capacity)])
++        if bias is not None:
++            output = output + bias
++        return output.view(*x.shape[:-1], output.shape[-1])
++
++    @staticmethod
++    def _mm(
++        layer: torch.nn.Module, x: torch.Tensor, mode: ActivationMode
++    ) -> torch.Tensor:
++        mxfp8 = _import_b12x_mxfp8()
++        assert mxfp8 is not None
++        plan, mode = layer.b12x_mxfp8_plans.select(x.shape[0], mode)
++        return mxfp8.mm(
++            x,
++            layer.b12x_mxfp8_packed_weight,
++            plan=plan,
++            required_mode=b12x_activation_mode(mode),
++        )
+--- a/vllm/model_executor/kernels/linear/nvfp4/b12x.py
++++ b/vllm/model_executor/kernels/linear/nvfp4/b12x.py
+@@ -6,10 +6,26 @@
+ import torch
+ 
+ from vllm._custom_ops import scaled_fp4_quant
+-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
++from vllm.model_executor.kernels.linear.phase_split import (
++    ActivationMode,
++    DualActivationKernel,
++    padding_rows,
++)
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    FLOAT4_E2M1_MAX,
++)
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    QuantKey,
++    kNvfp4DynamicTensor,
++)
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+-from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
++from vllm.utils.b12x import (
++    B12xWarmupUnit,
++    b12x_activation_mode,
++    plan_b12x_linear,
++    reuse_packed_weight_storage,
++)
+ from vllm.utils.b12x import (
+     get_b12x_blockscaled as _import_b12x_blockscaled,
+ )
+@@ -17,6 +33,32 @@
+ 
+ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
+ 
++# Maps a per-call amax to the largest FP8 E4M3 block scale.
++_NVFP4_SCALE_RANGE = FLOAT4_E2M1_MAX * torch.finfo(torch.float8_e4m3fn).max
++
++
++def _activation_global_scale(x: torch.Tensor) -> torch.Tensor:
++    """NVFP4 activation multiplier of a call from the absolute maximum of its
++    real rows: CUDA graph and data parallel padding rows may hold uninitialized
++    memory, which must not set the scale every row shares."""
++    if x.shape[0] == 0:
++        # No rows to scale; the max over them is undefined.
++        return x.new_ones((), dtype=torch.float32)
++    padding = padding_rows(x.shape[0])
++    if padding is not None:
++        amax = torch.linalg.vector_norm(x, float("inf"), dim=1)
++        amax = amax.masked_fill(padding, 0).amax().float()
++    elif x.is_cuda and torch.cuda.is_current_stream_capturing():
++        raise RuntimeError(
++            f"b12x NVFP4 activations of a {x.shape[0]}-row call in a CUDA graph "
++            "need the runner's padding mask (ForwardContext.is_padding), which "
++            "this forward pass does not set for these rows, e.g. a draft model; "
++            'use quantization_config.linear.phase.decode "unquantized"'
++        )
++    else:
++        amax = torch.linalg.vector_norm(x, float("inf")).float()
++    return _NVFP4_SCALE_RANGE / amax.clamp_min(1e-12)
++
+ 
+ def _apply_b12x_nvfp4_linear(
+     x: torch.Tensor,
+@@ -139,8 +181,14 @@
+         )
+ 
+ 
+-class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
+-    """BF16 x NVFP4 GEMM without activation quantization."""
++class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel, DualActivationKernel):
++    """BF16 x NVFP4 GEMM. With a phase, calls in an NVFP4 phase quantize their
++    activations with one global scale per call, computed from the absolute
++    maximum of the call's real rows."""
++
++    @classmethod
++    def activation_modes(cls) -> frozenset[ActivationMode]:
++        return frozenset((None, kNvfp4DynamicTensor))
+ 
+     @classmethod
+     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+@@ -159,15 +207,24 @@
+         super().process_weights_after_loading(layer)
+         blockscaled = _import_b12x_blockscaled()
+         assert blockscaled is not None
+-        packed_weight = blockscaled.pack_weight(
++        packed = blockscaled.pack_weight(
+             layer.weight,
+             layer.weight_scale,
+             recipe="nvfp4",
+             global_scale=layer.weight_global_scale,
+         )
+         layer.b12x_nvfp4_packed_weight = reuse_packed_weight_storage(
+-            getattr(layer, "b12x_nvfp4_packed_weight", None), packed_weight
++            getattr(layer, "b12x_nvfp4_packed_weight", None), packed
+         )
++        layer.b12x_nvfp4_plans = plan_b12x_linear(
++            blockscaled,
++            packed,
++            "nvfp4",
++            self.phase,
++            getattr(layer, "b12x_nvfp4_plans", None),
++        )
++        if self.phase is not None:
++            self.register_phase_layer(layer)
+ 
+     def get_b12x_warmup_unit(
+         self,
+@@ -175,23 +232,31 @@
+         token_counts: tuple[int, ...],
+         output_dtype: torch.dtype,
+     ) -> B12xWarmupUnit:
++        plans = layer.b12x_nvfp4_plans
++        mode = plans.quantized_mode
++        planned = {m for plan in plans.plans for m in plan.token_counts}
++        prefill_counts = set(plans.plan.token_counts)
++        covered = plans.decode_plan is not None and (
++            plans.cutoff is not None and plans.cutoff >= plans.capacity
++        )
++
+         def compile() -> None:
+-            for tokens in token_counts:
++            for tokens in sorted(set(token_counts) | planned):
+                 source = torch.zeros(
+                     (tokens, layer.weight.shape[1] * 2),
+                     dtype=output_dtype,
+                     device=layer.weight.device,
+                 )
+-                self.apply_weights(layer, source)
++                self.apply_mode(layer, source, mode=mode)
++                if covered and tokens in prefill_counts:
++                    # A cutoff at or above every planned row count leaves
++                    # the A16 prefill plan to calls above it only.
++                    self.apply_mode(layer, source, mode=None)
+ 
+         return B12xWarmupUnit(
+             name="NVFP4 W4A16",
+-            key=(
+-                type(self),
+-                layer.weight.device,
+-                tuple(layer.weight.shape),
+-                output_dtype,
+-            ),
++            # Every layer owns a plan that must be prepared before capture.
++            key=(type(self), *(plan.handle for plan in plans.plans), output_dtype),
+             compile=compile,
+         )
+ 
+@@ -201,18 +266,67 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if self.phase is not None:
++            return self.apply_phase(layer, x, bias)
++        return self.apply_mode(layer, x, bias, mode=None)
++
++    def apply_mode(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++        *,
++        mode: ActivationMode,
++    ) -> torch.Tensor:
+         if x.dtype != torch.bfloat16:
+             raise ValueError(f"b12x NVFP4 W4A16 requires BF16 input, got {x.dtype}")
+-        blockscaled = _import_b12x_blockscaled()
+-        assert blockscaled is not None
+-        output = blockscaled.mm(
+-            x.reshape(-1, x.shape[-1]).contiguous(),
+-            layer.b12x_nvfp4_packed_weight,
+-            required_mode="a16",
+-        )
++        if mode is not None and mode != kNvfp4DynamicTensor:
++            raise ValueError(f"b12x NVFP4 W4A16 does not support activations {mode}")
++        x_2d = x.reshape(-1, x.shape[-1]).contiguous()
++        # The plans cover every row count the scheduler can send. A larger call
++        # cannot prepare a new plan on first use without evicting kernels
++        # already captured in CUDA graphs.
++        capacity = layer.b12x_nvfp4_plans.capacity
++        if x_2d.shape[0] <= capacity:
++            output = self._mm(layer, x_2d, mode)
++        elif getattr(self, "phase", None) is not None:
++            # Vision-encoder linears can exceed the scheduler's token budget;
++            # a phase may quantize them, so they run in planned chunks.
++            output = torch.cat([self._mm(layer, c, mode) for c in x_2d.split(capacity)])
++        else:
++            raise ValueError(
++                f"b12x NVFP4 W4A16 got {x_2d.shape[0]} rows, above the planned "
++                f"capacity of {capacity} (the scheduler's token budget). Inputs "
++                "outside the language model, such as vision-encoder linears, are "
++                "not supported on this backend: keep them unquantized or use "
++                "another --linear-backend."
++            )
+         if bias is not None:
+             output = output + bias
+         return output.view(*x.shape[:-1], layer.weight.shape[0])
+ 
++    @staticmethod
++    def _mm(
++        layer: torch.nn.Module, x: torch.Tensor, mode: ActivationMode
++    ) -> torch.Tensor:
++        blockscaled = _import_b12x_blockscaled()
++        assert blockscaled is not None
++        packed = layer.b12x_nvfp4_packed_weight
++        plans = layer.b12x_nvfp4_plans
++        if plans.quantized_mode is None:
++            return blockscaled.mm(
++                x, packed, plan=plans.plan, required_mode=b12x_activation_mode(None)
++            )
++        plan, mode = plans.select(x.shape[0], mode)
++        # The plan's A16 regimes require a scale argument but never read it.
++        scale = packed.global_scale if mode is None else _activation_global_scale(x)
++        return blockscaled.mm(
++            x,
++            packed,
++            plan=plan,
++            activation_global_scale=scale,
++            required_mode=b12x_activation_mode(mode),
++        )
++
+ 
+ __all__ = ["B12xNvFp4LinearKernel", "B12xNvFp4W4A16LinearKernel"]
+--- a/vllm/model_executor/layers/quantization/modelopt_block_quant.py
++++ b/vllm/model_executor/layers/quantization/modelopt_block_quant.py
+@@ -31,7 +31,9 @@
+ from vllm.utils.b12x import (
+     B12X_BLOCK_CODECS,
+     B12xWarmupUnit,
++    b12x_plan_capacity,
+     get_b12x_blockscaled,
++    plan_b12x_blockscaled,
+     reuse_packed_weight_storage,
+ )
+ 
+@@ -324,13 +326,6 @@
+         api = get_b12x_blockscaled()
+         assert api is not None
+         config = get_current_vllm_config()
+-        scheduler = config.scheduler_config
+-        capture_sizes = config.compilation_config.cudagraph_capture_sizes or []
+-        capacity = max(
+-            scheduler.max_num_batched_tokens,
+-            scheduler.max_num_scheduled_tokens or 0,
+-            *capture_sizes,
+-        )
+         weight = layer.weight.data
+         if self.is_embedding:
+             bases = weight[..., :2].contiguous().view(torch.float16)
+@@ -338,6 +333,7 @@
+                 raise ValueError("Q8_0 embedding scales must be finite")
+             layer.b12x_embedding_plans = {}
+             width = weight.shape[1] * self.block_size
++            capacity, _ = b12x_plan_capacity(config)
+             if config.model_config is not None:
+                 capacity = max(capacity, config.model_config.max_model_len)
+ 
+@@ -356,17 +352,16 @@
+                 layer.b12x_embedding_plans[dtype] = plan
+         else:
+             packed = api.pack_weight(weight, recipe=self.codec)
+-            query = api.BlockscaledQuery(
+-                recipe=self.codec,
+-                num_tokens=capacity,
+-                in_features=packed.in_features,
+-                padded_in_features=packed.in_features,
+-                out_features=packed.out_features,
+-                activation_mode="a16",
+-            )
+-            plan = api.plan_regimes(
+-                query,
+-                exact_m=tuple(sorted({m for m in capture_sizes if 0 < m < capacity})),
++            _, plan = plan_b12x_blockscaled(
++                api,
++                config,
++                dict(
++                    recipe=self.codec,
++                    in_features=packed.in_features,
++                    padded_in_features=packed.in_features,
++                    out_features=packed.out_features,
++                    activation_mode="a16",
++                ),
+             )
+             layer.b12x_block_weight = reuse_packed_weight_storage(
+                 getattr(layer, "b12x_block_weight", None), packed
+--- a/vllm/model_executor/layers/quantization/online/base.py
++++ b/vllm/model_executor/layers/quantization/online/base.py
+@@ -338,6 +338,16 @@
+                 "supported: "
+                 f"{sorted(c.__name__ for c in _ONLINE_HADAMARD_LINEAR_METHODS)}"
+             )
++        # Online MXFP8 linears select their kernel through
++        # init_mxfp8_linear_kernel, which raises if that kernel cannot serve
++        # the phase (today only b12x on SM12x can). Other online methods pick
++        # their own kernels.
++        if spec.phase is not None and cls is not Mxfp8OnlineLinearMethod:
++            raise NotImplementedError(
++                f"quantization_config.linear.phase ({spec.phase}) is not "
++                f"supported for online {cls.__name__}; of the online methods, "
++                "only MXFP8 (--quantization mxfp8) supports it"
++            )
+         return cls
+ 
+     def resolve_quant_method_cls(
+--- a/vllm/model_executor/layers/quantization/utils/b12x_moe.py
++++ b/vllm/model_executor/layers/quantization/utils/b12x_moe.py
+@@ -30,7 +30,8 @@
+     if w2_scale.size(2) * 16 != half_size:
+         raise ValueError("w2 scale shape does not match gated w13")
+ 
+-    half_pad_size = round_up(half_size, 64) - half_size
++    import os
++    half_pad_size = round_up(half_size, int(os.environ.get("NOPAD_ALIGN", "64"))) - half_size
+     if half_pad_size == 0:
+         return w13, w13_scale, w2, w2_scale
+ 
+@@ -97,8 +98,9 @@
+ 
+     w13_scale = swizzle_blockscale(w13_scale)
+     pad_size = w13_scale.size(1) - w13.size(1)
+-    if pad_size > 0:
+-        if is_act_and_mul:
++    import os
++    if pad_size > 0 and not (is_act_and_mul and os.environ.get("NOPAD_ALIGN")):
++        if is_act_and_mul and os.environ.get("NOPAD_ALIGN") is None:
+             raise RuntimeError("gated NVFP4 MoE padding must precede scale swizzling")
+         w13 = F.pad(w13, (0, 0, 0, pad_size))
+         w2 = F.pad(w2, (0, pad_size // 2, 0, 0))
+--- a/vllm/model_executor/layers/quantization/utils/quant_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/quant_utils.py
+@@ -220,6 +220,9 @@
+ kNvfp4DynamicToken = QuantKey(
+     FP4_DTYPE, scale=kNvfp4DynamicGroupScale, scale2=kDynamicTokenScale
+ )
++kNvfp4DynamicTensor = QuantKey(
++    FP4_DTYPE, scale=kNvfp4DynamicGroupScale, scale2=kDynamicTensorScale
++)
+ 
+ 
+ def is_dynamic_per_token_outer_scale(key: QuantKey | None) -> bool:
+--- a/vllm/model_executor/model_loader/utils.py
++++ b/vllm/model_executor/model_loader/utils.py
+@@ -153,6 +153,7 @@
+     """
+     # Reclaim memory when an explicit lm_head has been
+     # loaded, but it is identical to the input embeddings.
++    from vllm.model_executor.kernels.linear import check_linear_phase_served
+     from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+     from vllm.model_executor.layers.quantization.online.moe_base import (
+         OnlineMoEMethodBase,
+@@ -215,6 +216,7 @@
+             release_device_memory_under_pressure(target_device)
+ 
+     finalize_model_weights(model, target_device)
++    check_linear_phase_served(model)
+ 
+ 
+ @contextmanager
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -198,6 +198,19 @@
+         if online_args is None:
+             return checkpoint_config
+         assert isinstance(online_args, QuantizationConfigArgs)
++        linear = online_args.linear
++        if (
++            online_args.moe is None
++            and online_args.targets is None
++            and linear is not None
++            and linear.weight is None
++            and linear.activation is None
++            and linear.hadamard_size is None
++            and linear.phase is not None
++        ):
++            # A phase alone changes how the checkpoint's linears run, not
++            # what they hold; kernel selection reads it from model_config.
++            return checkpoint_config
+ 
+         checkpoint_config.online_quantization_config = OnlineQuantizationConfig(
+             online_args
+--- a/vllm/utils/b12x.py
++++ b/vllm/utils/b12x.py
+@@ -4,13 +4,25 @@
+ 
+ import importlib
+ import importlib.util
+-from collections.abc import Callable, Hashable, Iterable
++from collections.abc import Callable, Hashable, Iterable, Iterator
++from contextlib import contextmanager
+ from dataclasses import dataclass, fields, is_dataclass
+ from types import ModuleType
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ 
+ import torch
+ 
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++
++if TYPE_CHECKING:
++    from vllm.config import VllmConfig
++    from vllm.config.quantization import PhaseSpec
++    from vllm.model_executor.kernels.linear.phase_split import PhasePlans
++    from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
++
++logger = init_logger(__name__)
++
+ # Logical elements and encoded bytes per block.
+ B12X_BLOCK_CODECS = {"iq2_xs": (256, 74), "iq2_xxs": (256, 66), "q8_0": (32, 34)}
+ 
+@@ -41,6 +53,8 @@
+         "b12x.gemm.blockscaled",
+         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
+         "b12x._lib.intrinsics",
++        # TODO: Remove once B12X exposes program retention publicly.
++        "b12x._lib.compile_plan",
+         "b12x.gemm.mxfp8_linear",
+         "b12x.gemm.tensor_fp8_linear",
+         "b12x.moe.fused_moe",
+@@ -81,6 +95,33 @@
+     return _get_submodule("b12x.attention.paged")
+ 
+ 
++# Retention scopes of the B12X programs launched during CUDA graph capture.
++_CUDAGRAPH_PROGRAMS: list[object] = []
++
++
++@contextmanager
++def retain_b12x_programs_for_cudagraphs() -> Iterator[None]:
++    """Keep the B12X programs launched in this scope loaded for the process.
++
++    B12X holds compiled programs weakly and their CUDA libraries are unloaded
++    once a program is garbage collected, while captured CUDA graphs keep
++    launching the kernels.
++    """
++    compile_plan = _get_submodule("b12x._lib.compile_plan")
++    # FlashInfer ships B12X on every CUDA install and the retention scope hooks
++    # Triton launches, so it is limited to SM12x, where B12X kernels run.
++    if (
++        compile_plan is None
++        or not current_platform.is_cuda()
++        or not current_platform.is_device_capability_family(120)
++    ):
++        yield
++        return
++    with compile_plan.retain_compiled_programs() as retained:
++        yield
++    _CUDAGRAPH_PROGRAMS.append(retained)
++
++
+ def b12x_warmup_token_counts(
+     *,
+     max_tokens: int,
+@@ -96,6 +137,37 @@
+     return tuple(sorted(counts))
+ 
+ 
++def b12x_plan_capacity(vllm_config: "VllmConfig") -> tuple[int, tuple[int, ...]]:
++    """Return the largest row count the scheduler can send to a linear and the
++    CUDA graph capture sizes below it. Planning these at load time keeps b12x
++    from preparing an undeclared row count on first use, which would evict
++    kernels already captured in CUDA graphs."""
++    scheduler = vllm_config.scheduler_config
++    capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
++    capacity = max(
++        scheduler.max_num_batched_tokens,
++        scheduler.max_num_scheduled_tokens or 0,
++        *capture_sizes,
++    )
++    return capacity, tuple(sorted({m for m in capture_sizes if 0 < m < capacity}))
++
++
++def plan_b12x_blockscaled(
++    api: ModuleType,
++    vllm_config: "VllmConfig",
++    query_fields: dict[str, Any],
++    **plan_kwargs: Any,
++) -> tuple[Any, Any]:
++    """Plan a b12x blockscaled linear for every row count it can be called with.
++
++    `query_fields` are the `BlockscaledQuery` fields other than `num_tokens`;
++    `plan_kwargs` are passed to `plan_regimes`. Returns the query and its plan.
++    """
++    capacity, exact_m = b12x_plan_capacity(vllm_config)
++    query = api.BlockscaledQuery(num_tokens=capacity, **query_fields)
++    return query, api.plan_regimes(query, exact_m=exact_m, **plan_kwargs)
++
++
+ def _same_packed_layout(current: Any, replacement: Any) -> bool:
+     if type(current) is not type(replacement):
+         return False
+@@ -135,3 +207,102 @@
+         return replacement
+     _copy_packed_tensors(current, replacement)
+     return current
++
++
++def b12x_activation_mode(mode: "QuantKey | None") -> str:
++    """b12x's name for activations in `mode`; None is unquantized."""
++    return "a16" if mode is None else "quantized"
++
++
++def plan_b12x_linear(
++    blockscaled: ModuleType,
++    packed: Any,
++    recipe: str,
++    phase: "PhaseSpec | None",
++    previous: "PhasePlans | None" = None,
++) -> "PhasePlans":
++    """Declare every serving shape of a packed b12x linear weight, with the
++    activations `phase` gives each call; None keeps BF16 activations. An
++    undeclared token count is prepared on first use, and that preparation
++    evicts kernels compiled earlier, including ones already captured in CUDA
++    graphs. `previous` is returned when nothing changed, e.g. on a weight
++    reload."""
++    from vllm.config import get_current_vllm_config
++    from vllm.model_executor.kernels.linear.phase_split import PhasePlans
++
++    capacity, capture_m = b12x_plan_capacity(get_current_vllm_config())
++    decode: QuantKey | None = None
++    prefill: QuantKey | None = None
++    cutoff = None
++    if phase is not None:
++        decode, prefill = phase.activation_modes()
++        cutoff = phase.max_decode_tokens
++        if (decode, prefill) != (None, None) and packed.padded_in_features % 128:
++            logger.warning_once(
++                "b12x %s keeps BF16 activations for input size %d, which is not "
++                "a multiple of 128",
++                recipe.upper(),
++                packed.padded_in_features,
++            )
++            decode = prefill = None
++        if cutoff is not None and cutoff >= capacity and decode is None:
++            # Every planned call is a decode call; larger ones (vision-encoder
++            # linears) run in capacity-sized chunks, so prefill never quantizes.
++            if prefill is not None:
++                logger.info_once(
++                    "max_decode_tokens=%d covers every step of at most %d "
++                    "tokens, so prefill activations stay unquantized",
++                    cutoff,
++                    capacity,
++                )
++            prefill = None
++    if decode == prefill:
++        cutoff = None
++    modes = (decode, prefill)
++    quantized = decode if decode is not None else prefill
++    common = dict(
++        recipe=recipe,
++        in_features=packed.in_features,
++        padded_in_features=packed.padded_in_features,
++        out_features=packed.out_features,
++        # The A16 regimes of NVFP4 plans with quantized ones take an unused
++        # activation scale.
++        activation_scale_available=recipe == "nvfp4" and quantized is not None,
++        global_scale_kind=getattr(packed, "global_scale_kind", None),
++    )
++    query = blockscaled.BlockscaledQuery(
++        num_tokens=capacity, activation_mode=b12x_activation_mode(quantized), **common
++    )
++    if (
++        previous is not None
++        and previous.key == query
++        and (previous.modes, previous.cutoff) == (modes, cutoff)
++    ):
++        return previous
++    exact_m = list(capture_m)
++    if decode is not None and prefill is None:
++        # plan_regimes only forces A16 up to a row count, so quantized decode
++        # calls get their own plan.
++        assert cutoff is not None
++        plan = blockscaled.plan_regimes(
++            blockscaled.BlockscaledQuery(
++                num_tokens=capacity,
++                activation_mode=b12x_activation_mode(None),
++                **common,
++            ),
++            exact_m=tuple(m for m in exact_m if m > cutoff),
++        )
++        decode_tokens = min(cutoff, capacity)
++        decode_plan = blockscaled.plan_regimes(
++            blockscaled.BlockscaledQuery(
++                num_tokens=decode_tokens,
++                activation_mode=b12x_activation_mode(decode),
++                **common,
++            ),
++            exact_m=tuple(m for m in exact_m if m < decode_tokens),
++        )
++        return PhasePlans(query, capacity, modes, cutoff, plan, decode_plan)
++    plan = blockscaled.plan_regimes(
++        query, exact_m=tuple(exact_m), a16_max_tokens=cutoff or 0
++    )
++    return PhasePlans(query, capacity, modes, cutoff, plan)
+--- a/vllm/utils/gc_utils.py
++++ b/vllm/utils/gc_utils.py
+@@ -97,8 +97,11 @@
+ 
+     A gc cycle during stream capture can invalidate the captured graph, e.g.
+     a finalized Triton kernel unloads its module. Opt out with
+-    VLLM_ENABLE_CUDAGRAPH_GC=1.
++    VLLM_ENABLE_CUDAGRAPH_GC=1. The B12X programs launched during capture stay
++    loaded regardless, since the graphs outlive the objects that own them.
+     """
++    from vllm.utils.b12x import retain_b12x_programs_for_cudagraphs
++
+     gc_was_enabled = gc.isenabled()
+     gc.collect()
+     should_freeze = not envs.VLLM_ENABLE_CUDAGRAPH_GC
+@@ -106,7 +109,8 @@
+         gc.freeze()
+         gc.disable()
+     try:
+-        yield
++        with retain_b12x_programs_for_cudagraphs():
++            yield
+     finally:
+         if should_freeze:
+             try:
+--- a/vllm/v1/simple_kv_offload/worker.py
++++ b/vllm/v1/simple_kv_offload/worker.py
+@@ -86,6 +86,7 @@
+         # Compute-done event recorded before each store; reused across steps
+         # (get_finished runs once per step, copy queue is FIFO).
+         self._store_compute_done: torch.Event | None = None
++        self._load_compute_done: torch.Event | None = None
+ 
+         # Pending event index sets, populated in bind_connector_metadata
+         self._pending_load_event_indices: set[int] = set()
+@@ -321,6 +322,17 @@
+         self._load_event_to_reqs = metadata.load_event_to_reqs
+         if metadata.load_event >= 0:
+             self._pending_load_event_indices.add(metadata.load_event)
++        if metadata.load_cpu_blocks:
++            # Mark everything already queued on the compute stream, before this
++            # step's forward is launched. The load destination blocks may have
++            # been freed by a request whose last step is still queued (e.g. its
++            # MTP draft forward runs after the sampled-token copy that lets the
++            # scheduler free the blocks), so the load must not start before that
++            # work completes. Recording here, not at launch time, keeps the load
++            # overlapped with this step's own forward.
++            if self._load_compute_done is None:
++                self._load_compute_done = torch.Event()
++            self._load_compute_done.record(torch.cuda.current_stream())
+         if metadata.store_event >= 0:
+             self._pending_store_event_indices.add(metadata.store_event)
+ 
+@@ -342,6 +354,7 @@
+                 is_store=False,
+                 event_idx=metadata.load_event,
+                 events_list=self._load_events,
++                wait_event=self._load_compute_done,
+             )
+ 
+     def wait_for_save(self) -> None:

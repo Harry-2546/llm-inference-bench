@@ -1,0 +1,48 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -22,6 +22,8 @@
+     )
+ """
+ 
++import os
++
+ import torch
+ from torch import nn
+ 
+@@ -58,6 +60,10 @@
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
++# Local test patch (2026-12-03): largest M for the SM120 small-M HC up kernel.
++_HC120_SMALL_M_MAX = int(os.environ.get("HC120_SMALL_M_MAX", "16"))
++
++
+ class GatedResidual(nn.Module):
+     """Gated HyperConnection with learnable low-rank mixing and injection.
+ 
+@@ -160,6 +166,7 @@
+         if self._use_hc_up_gate_mix_small_m and (
+             current_platform.is_device_capability_family(100)
+             or current_platform.is_device_capability(90)
++            or current_platform.is_device_capability_family(120)
+         ):
+             # CuTe DSL is imported only where the kernel can run.
+             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+@@ -222,6 +229,17 @@
+                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
+ 
++        # Local test patch (2026-12-03): SM120 uses the small-M kernel only.
++        if (
++            not lora
++            and current_platform.is_device_capability_family(120)
++            and self._use_hc_up_gate_mix_small_m
++            and num_tokens <= _HC120_SMALL_M_MAX
++        ):
++            from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
++
++            return hc_up_gate_mix_small_m(lowrank, xn, w_up)
++
+         if not lora and sm90:
+             if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
+                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m

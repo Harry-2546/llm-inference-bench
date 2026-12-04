@@ -1,0 +1,7 @@
+quick hermes-mini-12040601 on   free MiB [809, 677, 677, 741]
+  single_peak: {"tok_s": 762.0, "runs": [763.6, 760.3], "tokens": 7230, "accept_len": 4.87, "accept_pct": 96.9, "clk": [3067, 3067, 3067, 3067]}
+  c8_peak: {"tok_s": 3022, "runs": [3040, 3005], "accept_len": 4.78, "accept_pct": 94.6, "clk": [3067, 3067, 3060, 3067]}
+  prefill16k: {"tok_s": 14462, "runs": [14539, 14386], "tokens": 16413, "clk": [3030, 3037, 3030, 3045]}
+
+== hermes-mini-12040601: single peak 762.0  |  8-way peak 3022  |  prefill 16K 14462 tok/s
+saved -> ~/evals/bench/results.jsonl

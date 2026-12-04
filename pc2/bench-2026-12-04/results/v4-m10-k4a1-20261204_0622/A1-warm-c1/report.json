@@ -1,0 +1,81 @@
+{
+ "verdict": "PASS",
+ "gate_failures": [],
+ "warnings": [],
+ "traffic_guard": {
+  "available": true,
+  "sent": 20,
+  "engine_delta": 20,
+  "busy_at_start": 0,
+  "busy_at_end": 0,
+  "foreign": 0,
+  "lost": 0
+ },
+ "n_total": 10,
+ "n_ok": 10,
+ "n_fail": 0,
+ "failures_sample": [],
+ "rows": {
+  "local/warm": {
+   "n": 10,
+   "ttft_p50": 0.262,
+   "ttft_p90": 0.49,
+   "wall_p50": 0.939,
+   "decode_tps_p50": 341.1,
+   "decode_tps_pooled": 355.0,
+   "step_ms_p50": 6.68,
+   "accept_per_step": 1.34,
+   "in_p50": 58264.0,
+   "size_ratio_p50": 1.011,
+   "inside_profile_band": 0.9,
+   "calibrated": true,
+   "sized_from": [
+    "db_skeleton"
+   ],
+   "out_p50": 192.5,
+   "profile_out_p50": 640,
+   "truncated_rate": 0.4,
+   "reply_has_tool_call": 0.6,
+   "reasoning_share_p50": 0.928,
+   "profile_reasoning_share": 0.502,
+   "prefix_hit_mean": 0.983
+  }
+ },
+ "latency_reference_info_only": [
+  {
+   "bin": "<32K",
+   "real_n": 52,
+   "real_p50": 0.9,
+   "bench_n": 1,
+   "bench_wall_p50": 0.61
+  },
+  {
+   "bin": "<64K",
+   "real_n": 1031,
+   "real_p50": 1.5,
+   "bench_n": 5,
+   "bench_wall_p50": 0.8
+  },
+  {
+   "bin": "<128K",
+   "real_n": 2416,
+   "real_p50": 1.6,
+   "bench_n": 4,
+   "bench_wall_p50": 1.74
+  },
+  {
+   "bin": "<256K",
+   "real_n": 2080,
+   "real_p50": 2.2,
+   "bench_n": 0,
+   "bench_wall_p50": null
+  },
+  {
+   "bin": "<512K",
+   "real_n": 32,
+   "real_p50": 3.15,
+   "bench_n": 0,
+   "bench_wall_p50": null
+  }
+ ]
+}

@@ -1,0 +1,7 @@
+quick mini2-k3v1 on   free MiB [971, 999, 999, 1063]
+  single_peak: {"tok_s": 681.7, "runs": [680.4, 683.0], "tokens": 7230, "accept_len": 3.94, "accept_pct": 97.8, "clk": [3067, 3067, 3067, 3067]}
+  c8_peak: {"tok_s": 2800, "runs": [2795, 2804], "accept_len": 3.87, "accept_pct": 95.5, "clk": [3067, 3067, 3067, 3067]}
+  prefill16k: {"tok_s": 14306, "runs": [14265, 14346], "tokens": 16413, "clk": [3037, 3045, 3030, 3037]}
+
+== mini2-k3v1: single peak 681.7  |  8-way peak 2800  |  prefill 16K 14306 tok/s
+saved -> ~/evals/bench/results.jsonl
