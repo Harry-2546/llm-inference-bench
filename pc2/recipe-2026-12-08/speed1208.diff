@@ -1,0 +1,1067 @@
+--- /dev/null
++++ b/d7opt.py
+@@ -0,0 +1,546 @@
++# Local test patch (2026-12-07): small-M decode kernels for Qwen4Exp on SM120.
++# Env switches (all default off):
++#   D7_HCFP8=1    HC down/up projections read FP8 (per-row scale) weights
++#   D7_ROUTER=1   router logits via split-K GEMV instead of cuBLAS
++#   D7_SHGATE=1   shared-expert gate GEMV + sigmoid + mul in one kernel
++#   D7_SHPAD=1    SiluAndMul writes the zero-padded b12x down input directly
++import os
++
++import torch
++import triton
++import triton.language as tl
++
++HCFP8 = os.environ.get("D7_HCFP8", "0") == "1"
++ROUTER = os.environ.get("D7_ROUTER", "0") == "1"
++SHGATE = os.environ.get("D7_SHGATE", "0") == "1"
++SHPAD = os.environ.get("D7_SHPAD", "0") == "1"
++MAX_M = int(os.environ.get("D7_MAX_M", "32"))
++PDL = os.environ.get("D7_PDL", "0") == "1"
++FP8 = torch.float8_e4m3fn
++
++
++def _bm(m: int) -> int:
++    return max(16, triton.next_power_of_2(m))
++
++
++# ---------------------------------------------------------------------------
++# Split-K GEMV: out[M, N] = x[M, K] @ (w[N, K] * scale[N])^T, bf16 out.
++# The last CTA of each N tile sums the partials in fixed order and resets the
++# tile counter, so no zeroing pass is needed and results are deterministic.
++# EPI 0: plain bf16 round. EPI 1: HC down epilogue, SiLU(x / HC) on cols < RANK
++# after the bf16 round (same boundary as the CuTe kernel).
++# ---------------------------------------------------------------------------
++@triton.jit(do_not_specialize=["M"])
++def _splitk_kernel(
++    x_ptr, w_ptr, s_ptr, out_ptr, part_ptr, cnt_ptr,
++    M, stride_x, stride_o,
++    N: tl.constexpr, K: tl.constexpr, S: tl.constexpr,
++    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
++    HAS_SCALE: tl.constexpr, EPI: tl.constexpr, RANK: tl.constexpr, HC: tl.constexpr,
++    launch_pdl: tl.constexpr = False,
++):
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++    pid_n = tl.program_id(0)
++    pid_s = tl.program_id(1)
++    KS: tl.constexpr = K // S
++    rm = tl.arange(0, BM)
++    rn = pid_n * BN + tl.arange(0, BN)
++    rk = tl.arange(0, BK)
++    mmask = rm < M
++    nmask = rn < N
++    acc = tl.zeros((BM, BN), dtype=tl.float32)
++    k0 = pid_s * KS
++    for kb in range(0, KS, BK):
++        k = k0 + kb + rk
++        x = tl.load(x_ptr + rm[:, None] * stride_x + k[None, :], mask=mmask[:, None], other=0.0)
++        w = tl.load(w_ptr + rn[:, None] * K + k[None, :], mask=nmask[:, None], other=0.0)
++        acc = tl.dot(x.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)), acc)
++    if HAS_SCALE:
++        sc = tl.load(s_ptr + rn, mask=nmask, other=0.0)
++        acc = acc * sc[None, :]
++    poffs = (pid_s * BM + rm[:, None]) * N + rn[None, :]
++    pmask = mmask[:, None] & nmask[None, :]
++    tl.store(part_ptr + poffs, acc, mask=pmask)
++    if launch_pdl:
++        tl.extra.cuda.gdc_launch_dependents()
++    tl.debug_barrier()
++    old = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel")
++    if old == S - 1:
++        tot = tl.zeros((BM, BN), dtype=tl.float32)
++        for s in tl.static_range(S):
++            p = tl.load(part_ptr + (s * BM + rm[:, None]) * N + rn[None, :], mask=pmask,
++                        other=0.0, cache_modifier=".cg")
++            tot += p
++        y = tot.to(tl.bfloat16).to(tl.float32)
++        if EPI == 1:
++            z = y / HC
++            act = z * tl.sigmoid(z)
++            y = tl.where((rn < RANK)[None, :], act, y)
++        tl.store(out_ptr + rm[:, None] * stride_o + rn[None, :], y.to(tl.bfloat16), mask=pmask)
++        tl.atomic_xchg(cnt_ptr + pid_n, 0)
++
++
++class SplitKGemv:
++    """Owns the partial and counter buffers for one weight (fixed addresses)."""
++
++    def __init__(self, n: int, k: int, bn: int, s: int, device, max_m: int = MAX_M):
++        assert k % s == 0
++        self.n, self.k, self.bn, self.s = n, k, bn, s
++        self.bk = 128 if (k // s) % 128 == 0 else 64
++        assert (k // s) % self.bk == 0
++        self.tiles = triton.cdiv(n, bn)
++        self.max_bm = _bm(max_m)
++        self.part = torch.empty(s * self.max_bm * n, dtype=torch.float32, device=device)
++        self.cnt = torch.zeros(self.tiles, dtype=torch.int32, device=device)
++
++    def __call__(self, x, w, scale=None, epi=0, rank=0, hc=1, out=None):
++        m = x.shape[0]
++        assert m <= MAX_M and x.stride(1) == 1
++        if out is None:
++            out = torch.empty((m, self.n), dtype=torch.bfloat16, device=x.device)
++        bm = _bm(m)
++        _splitk_kernel[(self.tiles, self.s)](
++            x, w, scale if scale is not None else w, out, self.part, self.cnt,
++            m, x.stride(0), out.stride(0),
++            N=self.n, K=self.k, S=self.s, BM=bm, BN=self.bn, BK=self.bk,
++            HAS_SCALE=scale is not None, EPI=epi, RANK=rank, HC=hc,
++            num_warps=4,
++        )
++        return out
++
++
++# ---------------------------------------------------------------------------
++# HC up + sigmoid + 4-stream mean with FP8 weights.
++# out[m, h] = 1/HC * sum_s sigmoid(bf16(low[m] . w[s*H+h] * sc[s*H+h])) * xn[m, s*H+h]
++# ---------------------------------------------------------------------------
++@triton.jit(do_not_specialize=["M"])
++def _hc_up_fp8_kernel(
++    low_ptr, xn_ptr, w_ptr, s_ptr, out_ptr,
++    M, stride_low, stride_xn, stride_o,
++    H: tl.constexpr, R: tl.constexpr, HC: tl.constexpr,
++    BM: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    rm = tl.arange(0, BM)
++    rh = pid * BH + tl.arange(0, BH)
++    rk = tl.arange(0, BK)
++    mmask = rm < M
++    out = tl.zeros((BM, BH), dtype=tl.float32)
++    for st in tl.static_range(HC):
++        rows = st * H + rh
++        acc = tl.zeros((BM, BH), dtype=tl.float32)
++        for kb in tl.static_range(0, R, BK):
++            k = kb + rk
++            a = tl.load(low_ptr + rm[:, None] * stride_low + k[None, :], mask=mmask[:, None], other=0.0)
++            w = tl.load(w_ptr + rows[:, None] * R + k[None, :])
++            acc = tl.dot(a.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)), acc)
++        sc = tl.load(s_ptr + rows)
++        g = tl.sigmoid((acc * sc[None, :]).to(tl.bfloat16).to(tl.float32))
++        x = tl.load(xn_ptr + rm[:, None] * stride_xn + rows[None, :], mask=mmask[:, None], other=0.0)
++        out = tl.fma(g, x.to(tl.float32), out)
++    out = out / HC
++    tl.store(out_ptr + rm[:, None] * stride_o + rh[None, :], out.to(tl.bfloat16), mask=mmask[:, None])
++
++
++def hc_up_fp8(low, xn, w8, sc, hidden, hc=4):
++    m, r = low.shape
++    assert low.stride(1) == 1 and xn.stride(1) == 1
++    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=low.device)
++    bh = 16
++    _hc_up_fp8_kernel[(hidden // bh,)](
++        low, xn, w8, sc, out, m, low.stride(0), xn.stride(0), out.stride(0),
++        H=hidden, R=r, HC=hc, BM=_bm(m), BH=bh, BK=64, num_warps=4,
++    )
++    return out
++
++
++def quant_rows_fp8(w: torch.Tensor):
++    """Per-output-row e4m3 quantization. Returns (fp8 [N, K], fp32 scale [N])."""
++    wf = w.float()
++    amax = wf.abs().amax(dim=1).clamp(min=1e-12)
++    sc = amax / 448.0
++    q = (wf / sc[:, None]).clamp(-448.0, 448.0).to(FP8)
++    return q.contiguous(), sc.contiguous()
++
++
++# ---------------------------------------------------------------------------
++# Shared expert gate: y = bf16(bf16(sigmoid(bf16(x . wg))) * y), one kernel.
++# Each program recomputes the 1-wide dot product for its row (K = 2560).
++# ---------------------------------------------------------------------------
++@triton.jit
++def _shgate_kernel(x_ptr, wg_ptr, y_ptr, out_ptr, stride_x, stride_y, stride_o,
++                   K: tl.constexpr, BK: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
++                   launch_pdl: tl.constexpr = False):
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
++    row = tl.program_id(0).to(tl.int64)
++    blk = tl.program_id(1)
++    rk = tl.arange(0, BK)
++    acc = tl.zeros((BK,), dtype=tl.float32)
++    for kb in tl.static_range(0, K, BK):
++        k = kb + rk
++        x = tl.load(x_ptr + row * stride_x + k, mask=k < K, other=0.0).to(tl.float32)
++        w = tl.load(wg_ptr + k, mask=k < K, other=0.0).to(tl.float32)
++        acc += x * w
++    g = tl.sum(acc, axis=0).to(tl.bfloat16).to(tl.float32)
++    s = tl.sigmoid(g).to(tl.bfloat16).to(tl.float32)
++    rd = blk * BD + tl.arange(0, BD)
++    dm = rd < D
++    y = tl.load(y_ptr + row * stride_y + rd, mask=dm, other=0.0).to(tl.float32)
++    tl.store(out_ptr + row * stride_o + rd, (s * y).to(tl.bfloat16), mask=dm)
++
++
++def shared_gate(x, wg, y):
++    m, k = x.shape
++    d = y.shape[1]
++    out = torch.empty_like(y)
++    bd = 512
++    _shgate_kernel[(m, triton.cdiv(d, bd))](
++        x, wg, y, out, x.stride(0), y.stride(0), out.stride(0),
++        K=k, BK=512, D=d, BD=bd, num_warps=4, launch_pdl=PDL,
++    )
++    return out
++
++
++# ---------------------------------------------------------------------------
++# SiluAndMul into a zero-padded buffer for b12x (in_features % 128 != 0).
++# Matches vllm act_and_mul: bf16(silu) then bf16(silu * up).
++# ---------------------------------------------------------------------------
++@triton.jit
++def _silu_mul_pad_kernel(x_ptr, o_ptr, stride_x, stride_o,
++                         I: tl.constexpr, P: tl.constexpr, BP: tl.constexpr,
++                         launch_pdl: tl.constexpr = False):
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
++    row = tl.program_id(0).to(tl.int64)
++    c = tl.arange(0, BP)
++    valid = c < I
++    g = tl.load(x_ptr + row * stride_x + c, mask=valid, other=0.0).to(tl.float32)
++    u = tl.load(x_ptr + row * stride_x + I + c, mask=valid, other=0.0).to(tl.float32)
++    a = (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32)
++    y = tl.where(valid, a * u, 0.0)
++    tl.store(o_ptr + row * stride_o + c, y.to(tl.bfloat16), mask=c < P)
++
++
++def silu_mul_pad(x, padded: int):
++    m, two_i = x.shape
++    i = two_i // 2
++    buf = torch.empty((m, padded), dtype=torch.bfloat16, device=x.device)
++    _silu_mul_pad_kernel[(m,)](x, buf, x.stride(0), buf.stride(0),
++                               I=i, P=padded, BP=triton.next_power_of_2(padded), num_warps=2, launch_pdl=PDL)
++    view = buf[:, :i]
++    view._d7_padded = buf
++    return view
++
++
++# ---------------------------------------------------------------------------
++# Integration: HC split-stream up kernel, opaque custom ops, shared buffers.
++# HC calls run in order on one stream, so one buffer set serves every layer.
++# The router runs on the MoE aux stream, so it gets its own set.
++# ---------------------------------------------------------------------------
++HCDOWN = os.environ.get("D7_HCDOWN", "0") == "1"
++HCUP = os.environ.get("D7_HCUP", "0") == "1"
++
++
++@triton.jit(do_not_specialize=["M"])
++def _hc_up2_kernel(low_ptr, xn_ptr, w_ptr, out_ptr, part_ptr, cnt_ptr, M,
++                   stride_low, stride_xn, stride_o,
++                   H: tl.constexpr, R: tl.constexpr, HC: tl.constexpr,
++                   BM: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr, launch_pdl: tl.constexpr = False):
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++    pid = tl.program_id(0)
++    st = tl.program_id(1)
++    rm = tl.arange(0, BM)
++    rh = pid * BH + tl.arange(0, BH)
++    rk = tl.arange(0, BK)
++    mmask = rm < M
++    rows = st * H + rh
++    acc = tl.zeros((BM, BH), dtype=tl.float32)
++    for kb in tl.static_range(0, R, BK):
++        k = kb + rk
++        a = tl.load(low_ptr + rm[:, None] * stride_low + k[None, :],
++                    mask=mmask[:, None] & (k < R)[None, :], other=0.0)
++        w = tl.load(w_ptr + rows[:, None] * R + k[None, :], mask=(k < R)[None, :], other=0.0)
++        acc = tl.dot(a, tl.trans(w), acc)
++    g = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32))
++    x = tl.load(xn_ptr + rm[:, None] * stride_xn + rows[None, :], mask=mmask[:, None],
++                other=0.0).to(tl.float32)
++    pm = mmask[:, None]
++    tl.store(part_ptr + ((st * BM + rm[:, None]) * H + rh[None, :]), g * x, mask=pm)
++    if launch_pdl:
++        tl.extra.cuda.gdc_launch_dependents()
++    tl.debug_barrier()
++    old = tl.atomic_add(cnt_ptr + pid, 1, sem="acq_rel")
++    if old == HC - 1:
++        o = tl.zeros((BM, BH), dtype=tl.float32)
++        for s in tl.static_range(HC):
++            o += tl.load(part_ptr + ((s * BM + rm[:, None]) * H + rh[None, :]), mask=pm,
++                         other=0.0, cache_modifier=".cg")
++        o = o / HC
++        tl.store(out_ptr + rm[:, None] * stride_o + rh[None, :], o.to(tl.bfloat16), mask=pm)
++        tl.atomic_xchg(cnt_ptr + pid, 0)
++
++
++_BUF: dict = {}
++
++
++def _buf(name, numel, dtype, zero):
++    key = (name, torch.cuda.current_device())
++    t = _BUF.get(key)
++    if t is None or t.numel() < numel:
++        t = (torch.zeros if zero else torch.empty)(numel, dtype=dtype, device="cuda")
++        _BUF[key] = t
++    return t
++
++
++def prealloc(hidden=2560, hc=4, n_down=336, router_n=512):
++    """Allocate shared buffers before CUDA graph capture."""
++    bm = _bm(MAX_M)
++    _buf("down_part", 8 * bm * n_down, torch.float32, False)
++    _buf("down_cnt", 64, torch.int32, True)
++    _buf("up_part", hc * bm * hidden, torch.float32, False)
++    _buf("up_cnt", hidden // 16, torch.int32, True)
++    _buf("rt_part", 5 * bm * router_n, torch.float32, False)
++    _buf("rt_cnt", 64, torch.int32, True)
++
++
++def _splitk_call(x, w, n, k, bn, s, epi, rank, hc, part, cnt):
++    m = x.shape[0]
++    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    bk = 128 if (k // s) % 128 == 0 else 64
++    _splitk_kernel[(triton.cdiv(n, bn), s)](
++        x, w, w, out, part, cnt, m, x.stride(0), out.stride(0),
++        N=n, K=k, S=s, BM=_bm(m), BN=bn, BK=bk,
++        HAS_SCALE=False, EPI=epi, RANK=rank, HC=hc, num_warps=4, launch_pdl=PDL)
++    return out
++
++
++@torch.library.custom_op("d7::hc_down", mutates_args=())
++def hc_down_op(x: torch.Tensor, w: torch.Tensor, rank: int, hc: int) -> torch.Tensor:
++    n, k = w.shape
++    return _splitk_call(x, w, n, k, 16, 8, 1, rank, hc,
++                        _buf("down_part", 8 * _bm(MAX_M) * n, torch.float32, False),
++                        _buf("down_cnt", 64, torch.int32, True))
++
++
++@hc_down_op.register_fake
++def _(x, w, rank, hc):
++    return x.new_empty((x.shape[0], w.shape[0]))
++
++
++@torch.library.custom_op("d7::hc_up", mutates_args=())
++def hc_up_op(low: torch.Tensor, xn: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:
++    m, r = low.shape
++    hidden = w.shape[0] // hc
++    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=low.device)
++    bh = 32 if m <= 16 else 16
++    part = _buf("up_part", hc * _bm(MAX_M) * hidden, torch.float32, False)
++    cnt = _buf("up_cnt", hidden // 16, torch.int32, True)
++    _hc_up2_kernel[(hidden // bh, hc)](
++        low, xn, w, out, part, cnt, m, low.stride(0), xn.stride(0), out.stride(0),
++        H=hidden, R=r, HC=hc, BM=_bm(m), BH=bh, BK=64, num_warps=4, launch_pdl=PDL)
++    return out
++
++
++@hc_up_op.register_fake
++def _(low, xn, w, hc):
++    return low.new_empty((low.shape[0], w.shape[0] // hc))
++
++
++def router_gemv(x, w):
++    n, k = w.shape
++    s = 5 if k % (5 * 64) == 0 else 4
++    return _splitk_call(x, w, n, k, 16, s, 0, 0, 1,
++                        _buf("rt_part", 5 * _bm(MAX_M) * n, torch.float32, False),
++                        _buf("rt_cnt", 64, torch.int32, True))
++
++
++@torch.library.custom_op("d7::router", mutates_args=())
++def router_op(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
++    return router_gemv(x, w)
++
++
++@router_op.register_fake
++def _(x, w):
++    return x.new_empty((x.shape[0], w.shape[0]))
++
++
++# ---------------------------------------------------------------------------
++# D7_SMALLLIN: small MXFP8 linears (weight <= D7_SMALLLIN_MAXW elements) keep an
++# exact bf16 dequantized copy and run decode through the split-K GEMV with
++# bf16 activations (no activation quant kernel, no K padding).
++# ---------------------------------------------------------------------------
++SMALLLIN = os.environ.get("D7_SMALLLIN", "0") == "1"
++SMALLLIN_MAXW = int(os.environ.get("D7_SMALLLIN_MAXW", str(2560 * 400)))
++_SL_SEEN = set()
++
++
++def mxfp8_dequant_bf16(weight, weight_scale, in_features):
++    n = weight.shape[0]
++    sk = in_features // 32
++    sc = weight_scale[:n, :sk]
++    if sc.dtype == torch.uint8:
++        sc = torch.exp2(sc.to(torch.float32) - 127.0)
++    else:
++        sc = sc.to(torch.float32)
++    w = weight[:n, :in_features].to(torch.float32) * sc.repeat_interleave(32, dim=1)
++    return w.to(torch.bfloat16).contiguous()
++
++
++def _sl_cfg(n, k):
++    tiles = triton.cdiv(n, 16)
++    best = None
++    for s in (1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 64, 80):
++        if k % s:
++            continue
++        ks = k // s
++        if ks % 32:
++            continue
++        ctas = tiles * s
++        score = abs(ctas - 160)
++        if best is None or score < best[0]:
++            best = (score, s)
++    return best[1]
++
++
++def small_gemv(x, w):
++    m, k = x.shape
++    n = w.shape[0]
++    s = _sl_cfg(n, k)
++    ks = k // s
++    bk = 128 if ks % 128 == 0 else (64 if ks % 64 == 0 else 32)
++    sid = torch.cuda.current_stream().cuda_stream
++    part = _buf(("sl_part", sid), max(s * _bm(MAX_M) * n, 1 << 18), torch.float32, False)
++    cnt = _buf(("sl_cnt", sid), 1024, torch.int32, True)
++    if (n, k) not in _SL_SEEN:
++        _SL_SEEN.add((n, k))
++        print(f"[d7] small_gemv N={n} K={k} S={s} BK={bk}", flush=True)
++    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    _splitk_kernel[(triton.cdiv(n, 16), s)](
++        x, w, w, out, part, cnt, m, x.stride(0), out.stride(0),
++        N=n, K=k, S=s, BM=_bm(m), BN=16, BK=bk,
++        HAS_SCALE=False, EPI=0, RANK=0, HC=1, num_warps=4, launch_pdl=PDL)
++    return out
++
++
++# ---------------------------------------------------------------------------
++# D7_SMALLLIN: small MXFP8 linears (weight <= D7_SMALLLIN_MAXW elements) keep an
++# exact bf16 dequantized copy and run decode through the split-K GEMV with
++# bf16 activations (no activation quant kernel, no K padding).
++# ---------------------------------------------------------------------------
++SMALLLIN = os.environ.get("D7_SMALLLIN", "0") == "1"
++SMALLLIN_MAXW = int(os.environ.get("D7_SMALLLIN_MAXW", str(2560 * 400)))
++_SL_SEEN = set()
++
++
++def mxfp8_dequant_bf16(weight, weight_scale, in_features):
++    n = weight.shape[0]
++    sk = in_features // 32
++    sc = weight_scale[:n, :sk]
++    if sc.dtype == torch.uint8:
++        sc = torch.exp2(sc.to(torch.float32) - 127.0)
++    else:
++        sc = sc.to(torch.float32)
++    w = weight[:n, :in_features].to(torch.float32) * sc.repeat_interleave(32, dim=1)
++    return w.to(torch.bfloat16).contiguous()
++
++
++def _sl_cfg(n, k):
++    tiles = triton.cdiv(n, 16)
++    best = None
++    for s in (1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 64, 80):
++        if k % s:
++            continue
++        ks = k // s
++        if ks % 32:
++            continue
++        ctas = tiles * s
++        score = abs(ctas - 160)
++        if best is None or score < best[0]:
++            best = (score, s)
++    return best[1]
++
++
++def small_gemv(x, w):
++    m, k = x.shape
++    n = w.shape[0]
++    s = _sl_cfg(n, k)
++    ks = k // s
++    bk = 128 if ks % 128 == 0 else (64 if ks % 64 == 0 else 32)
++    sid = torch.cuda.current_stream().cuda_stream
++    part = _buf(("sl_part", sid), max(s * _bm(MAX_M) * n, 1 << 18), torch.float32, False)
++    cnt = _buf(("sl_cnt", sid), 1024, torch.int32, True)
++    if (n, k) not in _SL_SEEN:
++        _SL_SEEN.add((n, k))
++        print(f"[d7] small_gemv N={n} K={k} S={s} BK={bk}", flush=True)
++    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    _splitk_kernel[(triton.cdiv(n, 16), s)](
++        x, w, w, out, part, cnt, m, x.stride(0), out.stride(0),
++        N=n, K=k, S=s, BM=_bm(m), BN=16, BK=bk,
++        HAS_SCALE=False, EPI=0, RANK=0, HC=1, num_warps=4, launch_pdl=PDL)
++    return out
++
++
++# ---------------------------------------------------------------------------
++# D7_HC8: HC down/up with FP8 (per-row scale) weights for 1 <= M <= D7_HC8_MAXM.
++# Weight tiles are loaded before gdc_wait so they overlap the previous kernel.
++# ---------------------------------------------------------------------------
++from d7pre import _sk_pre, _up_pre  # noqa: E402
++
++HC8 = os.environ.get("D7_HC8", "0") == "1"
++HC8_MAXM = int(os.environ.get("D7_HC8_MAXM", "16"))
++HC8_PDL = os.environ.get("D7_HC8_PDL", "1") == "1"
++
++
++def prealloc_hc8(hidden=2560, hc=4, n_down=336):
++    bm = _bm(HC8_MAXM)
++    _buf("d8_part", 20 * bm * n_down, torch.float32, False)
++    _buf("d8_cnt", 64, torch.int32, True)
++    _buf("u8_part", hc * bm * hidden, torch.float32, False)
++    _buf("u8_cnt", hidden // 16, torch.int32, True)
++
++
++@torch.library.custom_op("d7::hc_down8", mutates_args=())
++def hc_down8_op(x: torch.Tensor, w8: torch.Tensor, sc: torch.Tensor, rank: int, hc: int) -> torch.Tensor:
++    m = x.shape[0]
++    n, k = w8.shape
++    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    bn, s = 32, 20
++    _sk_pre[(triton.cdiv(n, bn), s)](
++        x, w8, sc, out,
++        _buf("d8_part", 20 * _bm(HC8_MAXM) * n, torch.float32, False),
++        _buf("d8_cnt", 64, torch.int32, True),
++        m, x.stride(0), out.stride(0),
++        N=n, K=k, S=s, BM=_bm(m), BN=bn, HAS_SCALE=True, EPI=1, RANK=rank, HC=hc,
++        num_warps=4, launch_pdl=HC8_PDL)
++    return out
++
++
++@hc_down8_op.register_fake
++def _(x, w8, sc, rank, hc):
++    return x.new_empty((x.shape[0], w8.shape[0]))
++
++
++@torch.library.custom_op("d7::hc_up8", mutates_args=())
++def hc_up8_op(low: torch.Tensor, xn: torch.Tensor, w8: torch.Tensor, sc: torch.Tensor, hc: int) -> torch.Tensor:
++    m, r = low.shape
++    hidden = w8.shape[0] // hc
++    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=low.device)
++    bh = 32
++    _up_pre[(hidden // bh, hc)](
++        low, xn, w8, sc, out,
++        _buf("u8_part", hc * _bm(HC8_MAXM) * hidden, torch.float32, False),
++        _buf("u8_cnt", hidden // 16, torch.int32, True),
++        m, low.stride(0), xn.stride(0), out.stride(0),
++        H=hidden, R=r, RP=triton.next_power_of_2(r), HC=hc, BM=_bm(m), BH=bh,
++        HAS_SCALE=True, num_warps=4, launch_pdl=HC8_PDL)
++    return out
++
++
++@hc_up8_op.register_fake
++def _(low, xn, w8, sc, hc):
++    return low.new_empty((low.shape[0], w8.shape[0] // hc))
+--- /dev/null
++++ b/d7pre.py
+@@ -0,0 +1,111 @@
++# Weight-preloading (PDL) variants: each CTA loads its whole weight tile before gdc_wait.
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit(do_not_specialize=["M"])
++def _sk_pre(x_ptr, w_ptr, s_ptr, out_ptr, part_ptr, cnt_ptr, M, stride_x, stride_o,
++            N: tl.constexpr, K: tl.constexpr, S: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
++            HAS_SCALE: tl.constexpr, EPI: tl.constexpr, RANK: tl.constexpr, HC: tl.constexpr,
++            launch_pdl: tl.constexpr = False):
++    pid_n = tl.program_id(0)
++    pid_s = tl.program_id(1)
++    KS: tl.constexpr = K // S
++    rm = tl.arange(0, BM)
++    rn = pid_n * BN + tl.arange(0, BN)
++    k = pid_s * KS + tl.arange(0, KS)
++    nmask = rn < N
++    w = tl.load(w_ptr + rn[:, None] * K + k[None, :], mask=nmask[:, None], other=0.0)
++    if HAS_SCALE:
++        sc = tl.load(s_ptr + rn, mask=nmask, other=0.0)
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++    mmask = rm < M
++    x = tl.load(x_ptr + rm[:, None] * stride_x + k[None, :], mask=mmask[:, None], other=0.0)
++    acc = tl.dot(x.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)))
++    if HAS_SCALE:
++        acc = acc * sc[None, :]
++    pmask = mmask[:, None] & nmask[None, :]
++    tl.store(part_ptr + (pid_s * BM + rm[:, None]) * N + rn[None, :], acc, mask=pmask)
++    if launch_pdl:
++        tl.extra.cuda.gdc_launch_dependents()
++    tl.debug_barrier()
++    old = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel")
++    if old == S - 1:
++        tot = tl.zeros((BM, BN), dtype=tl.float32)
++        for s in tl.static_range(S):
++            tot += tl.load(part_ptr + (s * BM + rm[:, None]) * N + rn[None, :], mask=pmask,
++                           other=0.0, cache_modifier=".cg")
++        y = tot.to(tl.bfloat16).to(tl.float32)
++        if EPI == 1:
++            z = y / HC
++            y = tl.where((rn < RANK)[None, :], z * tl.sigmoid(z), y)
++        tl.store(out_ptr + rm[:, None] * stride_o + rn[None, :], y.to(tl.bfloat16), mask=pmask)
++        tl.atomic_xchg(cnt_ptr + pid_n, 0)
++
++
++@triton.jit(do_not_specialize=["M"])
++def _up_pre(low_ptr, xn_ptr, w_ptr, s_ptr, out_ptr, part_ptr, cnt_ptr, M, stride_low, stride_xn, stride_o,
++            H: tl.constexpr, R: tl.constexpr, RP: tl.constexpr, HC: tl.constexpr, BM: tl.constexpr,
++            BH: tl.constexpr, HAS_SCALE: tl.constexpr, launch_pdl: tl.constexpr = False):
++    pid = tl.program_id(0)
++    st = tl.program_id(1)
++    rm = tl.arange(0, BM)
++    rh = pid * BH + tl.arange(0, BH)
++    rk = tl.arange(0, RP)
++    kmask = rk < R
++    rows = st * H + rh
++    w = tl.load(w_ptr + rows[:, None] * R + rk[None, :], mask=kmask[None, :], other=0.0)
++    if HAS_SCALE:
++        sc = tl.load(s_ptr + rows)
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++    mmask = rm < M
++    a = tl.load(low_ptr + rm[:, None] * stride_low + rk[None, :],
++                mask=mmask[:, None] & kmask[None, :], other=0.0)
++    acc = tl.dot(a, tl.trans(w.to(tl.bfloat16)))
++    if HAS_SCALE:
++        acc = acc * sc[None, :]
++    g = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32))
++    x = tl.load(xn_ptr + rm[:, None] * stride_xn + rows[None, :], mask=mmask[:, None],
++                other=0.0).to(tl.float32)
++    pm = mmask[:, None]
++    tl.store(part_ptr + ((st * BM + rm[:, None]) * H + rh[None, :]), g * x, mask=pm)
++    if launch_pdl:
++        tl.extra.cuda.gdc_launch_dependents()
++    tl.debug_barrier()
++    old = tl.atomic_add(cnt_ptr + pid, 1, sem="acq_rel")
++    if old == HC - 1:
++        o = tl.zeros((BM, BH), dtype=tl.float32)
++        for s in tl.static_range(HC):
++            o += tl.load(part_ptr + ((s * BM + rm[:, None]) * H + rh[None, :]), mask=pm,
++                         other=0.0, cache_modifier=".cg")
++        tl.store(out_ptr + rm[:, None] * stride_o + rh[None, :], (o / HC).to(tl.bfloat16), mask=pm)
++        tl.atomic_xchg(cnt_ptr + pid, 0)
++
++
++def bm(m):
++    return max(16, triton.next_power_of_2(m))
++
++
++def down_pre(x, w, sc, rank, hc, part, cnt, S=20, BN=16, pdl=True, nw=4):
++    m = x.shape[0]
++    n, k = w.shape
++    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    _sk_pre[(triton.cdiv(n, BN), S)](
++        x, w, sc if sc is not None else w, out, part, cnt, m, x.stride(0), out.stride(0),
++        N=n, K=k, S=S, BM=bm(m), BN=BN, HAS_SCALE=sc is not None, EPI=1, RANK=rank, HC=hc,
++        num_warps=nw, launch_pdl=pdl)
++    return out
++
++
++def up_pre(low, xn, w, sc, part, cnt, hc=4, BH=16, pdl=True, nw=4):
++    m, r = low.shape
++    hidden = w.shape[0] // hc
++    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=low.device)
++    _up_pre[(hidden // BH, hc)](
++        low, xn, w, sc if sc is not None else w, out, part, cnt, m, low.stride(0), xn.stride(0),
++        out.stride(0), H=hidden, R=r, RP=triton.next_power_of_2(r), HC=hc, BM=bm(m), BH=BH,
++        HAS_SCALE=sc is not None, num_warps=nw, launch_pdl=pdl)
++    return out
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -504,6 +504,10 @@
+         if dim == 0 and should_nccl_symm_mem_ag_rs():
+             return self._all_gather_symm_mem(input_.contiguous())
+ 
++        _ag = self._d7_try_ag(input_, dim)
++        if _ag is not None:
++            return _ag
++
+         pynccl_comm = self.pynccl_comm
+         if pynccl_comm is None or pynccl_comm.disabled:
+             return super().all_gather(input_, dim)
+@@ -536,6 +540,48 @@
+             + input_size[dim + 1 :]
+         )
+ 
++    _d7_ag_ws = None
++    _d7_ag_maxb = 0
++    _d7_ag_seen = None
++
++    def _d7_try_ag(self, input_: torch.Tensor, dim: int):
++        ws = self._d7_ag_ws
++        if ws is None:
++            return None
++        nbytes = input_.numel() * input_.element_size()
++        size = input_.size()
++        ok = (
++            0 < nbytes <= self._d7_ag_maxb
++            and input_.is_cuda
++            and input_.is_contiguous()
++            and input_.dim() >= 1
++            and size[0] > 0
++        )
++        v = None
++        if ok:
++            row_bytes = nbytes // size[0]
++            ok = row_bytes % 16 == 0
++            if ok:
++                v = input_.reshape(size[0], -1).view(torch.uint8).view(torch.bfloat16)
++                ok = ws.supports(v)
++        if self._d7_ag_seen is not None and len(self._d7_ag_seen) < 64:
++            key = (tuple(size), str(input_.dtype), dim, bool(ok))
++            if key not in self._d7_ag_seen:
++                self._d7_ag_seen.add(key)
++                logger.info("D7AG shape=%s dtype=%s dim=%d ipc=%s", *key)
++        if not ok:
++            return None
++        out = ws.all_gather(v)
++        out = out.view(torch.uint8).view(input_.dtype).reshape(
++            (self.world_size * size[0],) + tuple(size[1:])
++        )
++        if dim == 0:
++            return out
++        out = out.reshape((self.world_size,) + tuple(size)).movedim(0, dim)
++        return out.reshape(
++            size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
++        )
++
+     def _maybe_aiter_all_gather(
+         self, input_: torch.Tensor, dim: int
+     ) -> torch.Tensor | None:
+--- a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
+@@ -184,13 +184,18 @@
+         # sync makes that assertion explicit before relaxing FlashInfer's
+         # single-stream guard. Captured launches themselves are exempt from the
+         # guard, while capture warmups execute and bind to the capture stream.
++        agws = getattr(self, "_d7_ag_ws", None)
+         torch.accelerator.synchronize(self.device)
+         workspace.rebind_stream()
++        if agws is not None:
++            agws.rebind_stream()
+         try:
+             yield
+         finally:
+             torch.accelerator.synchronize(self.device)
+             workspace.rebind_stream()
++            if agws is not None:
++                agws.rebind_stream()
+ 
+     def destroy(self) -> None:
+         workspace = self.workspace
+@@ -237,3 +242,30 @@
+         capture_sizes=capture_sizes,
+         tune_cache=tune_cache,
+     )
++    import os
++    maxb = int(os.environ.get("D7_AG_MAXB", "0"))
++    if maxb > 0 and pcie_comm.workspace is not None:
++        torch.accelerator.synchronize(pcie_comm.device)
++        agws = flashinfer_comm.PcieIpcAllGatherWorkspace(
++            group=pcie_comm.group,
++            max_numel=maxb // 2,
++            dtype=torch.bfloat16,
++        )
++        tune = os.environ.get("D7_AG_TUNE", "")
++        if tune:
++            # "rows:hidden_bf16,..." exact shapes seen in the D7AG log
++            shapes = [tuple(int(x) for x in s.split(":")) for s in tune.split(",")]
++            for rows in sorted({r for r, _ in shapes}):
++                pass
++            agws.rebind_stream()
++            hid = sorted({h for _, h in shapes})
++            agws._tuning_state.tune_batches = tuple(sorted({r for r, _ in shapes}))
++            agws.tune(hid)
++        torch.accelerator.synchronize(pcie_comm.device)
++        agws.rebind_stream()
++        pcie_comm._d7_ag_ws = agws
++        communicator._d7_ag_ws = agws
++        communicator._d7_ag_maxb = maxb
++        if os.environ.get("D7_AG_LOG", "1") == "1" and tp_group.rank_in_group == 0:
++            communicator._d7_ag_seen = set()
++        logger.info("D7AG FlashInfer PCIe IPC all-gather on, max_bytes=%d", maxb)
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -5,6 +5,8 @@
+ 
+ import torch
+ 
++import d7opt as _d7
++
+ from vllm.model_executor.kernels.linear.phase_split import (
+     ActivationMode,
+     DualActivationKernel,
+@@ -109,6 +111,8 @@
+             f"b12x MXFP8 weight_scale must be 2D, got {weight_scale.ndim}D"
+         )
+ 
++        if _d7.SMALLLIN and out_features * in_features <= _d7.SMALLLIN_MAXW:
++            layer._d7_bf16w = _d7.mxfp8_dequant_bf16(weight, weight_scale, in_features)
+         mxfp8 = _import_b12x_mxfp8()
+         assert mxfp8 is not None
+         scale_k = in_features // MXFP8_BLOCK_SIZE
+@@ -236,7 +240,26 @@
+                 "quantization_config.linear.phase on b12x MXFP8 requires BF16 "
+                 f"activations (--dtype bfloat16), got {x.dtype}"
+             )
+-        x_2d = x.reshape(-1, x.shape[-1]).contiguous()
++        _w16 = getattr(layer, "_d7_bf16w", None)
++        if (
++            _w16 is not None
++            and bias is None
++            and x.dtype == torch.bfloat16
++            and 1 <= x.numel() // x.shape[-1] <= _d7.MAX_M
++        ):
++            _x2 = x.reshape(-1, x.shape[-1])
++            if _x2.stride(1) != 1:
++                _x2 = _x2.contiguous()
++            return _d7.small_gemv(_x2, _w16).view(*x.shape[:-1], _w16.shape[0])
++        x_2d = x.reshape(-1, x.shape[-1])
++        if not (
++            _d7.SHPAD
++            and x_2d.stride(1) == 1
++            and x_2d.stride(0)
++            == int(layer.b12x_mxfp8_packed_weight.padded_in_features)
++            > x_2d.shape[1]
++        ):
++            x_2d = x_2d.contiguous()
+         # The plans cover every row count the scheduler can send. Vision-encoder
+         # linears can exceed that budget (main's unplanned MXFP8 path accepts
+         # them), so larger inputs run in planned chunks.
+--- a/vllm/model_executor/models/qwen3_moe.py
++++ b/vllm/model_executor/models/qwen3_moe.py
+@@ -28,6 +28,8 @@
+ from typing import Any
+ 
+ import torch
++
++import d7opt as _d7
+ import torch.nn.functional as F
+ from torch import nn
+ 
+@@ -128,11 +130,33 @@
+ 
+     def forward(self, x):
+         gate_up, _ = self.gate_up_proj(x)
+-        out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
++        _pk = getattr(
++            getattr(self.down_proj, "b12x_mxfp8_packed_weight", None), "padded_in_features", None
++        )
++        if (
++            _d7.SHPAD
++            and _pk is not None
++            and gate_up.dim() == 2
++            and 1 <= gate_up.shape[0] <= _d7.MAX_M
++            and int(_pk) > gate_up.shape[1] // 2
++        ):
++            out = _d7.silu_mul_pad(gate_up, int(_pk))
++        else:
++            out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+         out, _ = self.down_proj(out)
+ 
+         if self.expert_gate is not None:
+-            out = F.sigmoid(self.expert_gate(x)[0]) * out
++            if (
++                _d7.SHGATE
++                and x.dim() == 2
++                and out.dim() == 2
++                and 1 <= x.shape[0] <= _d7.MAX_M
++                and self.expert_gate.weight.dtype == torch.bfloat16
++                and x.stride(1) == 1
++            ):
++                out = _d7.shared_gate(x, self.expert_gate.weight.view(-1), out)
++            else:
++                out = F.sigmoid(self.expert_gate(x)[0]) * out
+ 
+         return out
+ 
+--- a/vllm/models/qwen4_exp/common/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
+@@ -7,7 +7,9 @@
+ Unified Virtual Addressing on any CUDA-alike platform.
+ """
+ 
++import os
+ import threading
++_D7_PLEAR = os.environ.get("D7_PLEAR", "0") == "1"
+ from abc import ABC, abstractmethod
+ from typing import ClassVar
+ 
+@@ -178,6 +180,14 @@
+             # Each vocabulary row has one owner, so reduce the raw FP8 bytes.
+             reduced = self.parallel_group.all_reduce(embeddings.view(torch.int8))
+             return reduced.view(embeddings.dtype)
++        if (
++            _D7_PLEAR
++            and embeddings.is_contiguous()
++            and embeddings.numel() % 2560 == 0
++            and 0 < embeddings.numel() // 2560 <= 2048
++        ):
++            flat = embeddings.view(-1, 2560)
++            return self.parallel_group.all_reduce(flat).view(embeddings.shape)
+         return self.parallel_group.all_reduce(embeddings)
+ 
+     @abstractmethod
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -24,6 +24,8 @@
+ 
+ import os
+ 
++import d7opt as _d7
++
+ import torch
+ from torch import nn
+ 
+@@ -64,6 +66,20 @@
+ _HC120_SMALL_M_MAX = int(os.environ.get("HC120_SMALL_M_MAX", "16"))
+ 
+ 
++from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase as _QMB
++
++
++class _D7HcQuant(_QMB):
++    def create_weights(self, *args, **kwargs):
++        pass
++
++    def apply(self, layer, *args, **kwargs):
++        raise NotImplementedError
++
++    def process_weights_after_loading(self, layer):
++        layer._d7_quant()
++
++
+ class GatedResidual(nn.Module):
+     """Gated HyperConnection with learnable low-rank mixing and injection.
+ 
+@@ -163,6 +179,7 @@
+         self._use_hc_up_gate_mix_triton = not batch_invariant and (
+             hc_up_gate_mix_triton_supported(w_up, self.hc_count)
+         )
++        self._d7_init()
+         if self._use_hc_up_gate_mix_small_m and (
+             current_platform.is_device_capability_family(100)
+             or current_platform.is_device_capability(90)
+@@ -181,6 +198,22 @@
+                 torch.accelerator.current_device_index(),
+             )
+ 
++    def _d7_init(self):
++        if _d7.HCDOWN or _d7.HCUP or _d7.ROUTER:
++            _d7.prealloc()
++        if _d7.HC8:
++            _d7.prealloc_hc8()
++            self.quant_method = _D7HcQuant()
++
++    def _d7_quant(self):
++        if self.use_combine:
++            q, sc = _d7.quant_rows_fp8(self.input_mix_weight_down_block_inject.weight.data)
++            self.register_buffer("_d7_wd8", q, persistent=False)
++            self.register_buffer("_d7_sd8", sc, persistent=False)
++        q, sc = _d7.quant_rows_fp8(self.input_mix_weight_up.weight.data)
++        self.register_buffer("_d7_wu8", q, persistent=False)
++        self.register_buffer("_d7_su8", sc, persistent=False)
++
+     def _down_and_inject(
+         self, xn: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+@@ -189,6 +222,14 @@
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+         num_tokens = xn.shape[0]
++        if _d7.HC8 and 1 <= num_tokens <= _d7.HC8_MAXM and xn.stride(1) == 1:
++            out = torch.ops.d7.hc_down8(xn, self._d7_wd8, self._d7_sd8, self.hc_lowrank, self.hc_count)
++            return out[:, : self.hc_lowrank], out[:, self.hc_lowrank : self.hc_lowrank + self.hc_count]
++        if _d7.HCDOWN and 1 <= num_tokens <= _d7.MAX_M and xn.stride(1) == 1:
++            out = torch.ops.d7.hc_down(
++                xn, self.input_mix_weight_down_block_inject.weight, self.hc_lowrank, self.hc_count
++            )
++            return out[:, : self.hc_lowrank], out[:, self.hc_lowrank : self.hc_lowrank + self.hc_count]
+         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
+             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+         )
+@@ -219,6 +260,10 @@
+         w_up = self.input_mix_weight_up.weight
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
++        if _d7.HC8 and not lora and self.hc_count == 4 and 1 <= num_tokens <= _d7.HC8_MAXM:
++            return torch.ops.d7.hc_up8(lowrank, xn, self._d7_wu8, self._d7_su8, self.hc_count)
++        if _d7.HCUP and not lora and self.hc_count == 4 and 1 <= num_tokens <= _d7.MAX_M:
++            return torch.ops.d7.hc_up(lowrank, xn, w_up, self.hc_count)
+         sm100 = current_platform.is_device_capability_family(100)
+         sm90 = current_platform.is_device_capability(90)
+ 
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -4,6 +4,7 @@
+ 
+ import torch
+ 
++import vllm.envs as envs
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+@@ -480,17 +481,10 @@
+     BLOCK_SIZE: tl.constexpr,
+     launch_pdl: tl.constexpr,
+ ) -> None:
+-    HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
+-    NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
+-    NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
+-
+     pid = tl.program_id(0)
+     row = (pid // HC).to(tl.int64)
+     stream = pid % HC
+-    offs_hc = tl.arange(0, HC_PAD)
+-    mask_hc = offs_hc < HC
+-    tile_ids = tl.arange(0, NUM_TILES_PAD)
+-    offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
++    offs_inner = tl.arange(0, BLOCK_SIZE)
+     mask_inner = offs_inner < HC_DIM
+     offs = stream * HC_DIM + offs_inner
+     # Shared norm weights repeat across streams; per-branch weights use the
+@@ -506,15 +500,14 @@
+     # loads before consuming any of them.
+     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
+     if inj_ptr is not None:
+-        inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
++        inj = tl.load(inj_ptr + row * stride_inj + stream)
+     block = tl.load(
+         block_ptr + row * stride_block + offs_inner,
+         mask_inner,
+         other=0.0,
+     )
+     if inj_ptr is not None:
+-        inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
+-        block = block.to(tl.float32) * tl.sum(tl.where(offs_hc == stream, inj, 0.0))
++        block = block.to(tl.float32) * (2.0 * tl.sigmoid(inj.to(tl.float32) / HC))
+     # Round the materialized combine result before normalization. This matches
+     # the unfused combine -> RMSNorm boundary.
+     out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
+@@ -523,8 +516,7 @@
+     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
+ 
+     out = out.to(tl.float32)
+-    sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
+-    rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
++    rrms = tl.rsqrt(tl.sum(out * out) / HC_DIM + EPS)
+ 
+     if inj_ptr is not None:
+         # Loading the weight earlier helps decode but keeps the tile live across
+@@ -559,7 +551,12 @@
+ 
+     out = residual.new_empty(residual.shape)
+     y = residual.new_empty(residual.shape)
+-    BLOCK_SIZE = 512
++    BLOCK_SIZE = triton.next_power_of_2(hc_dim)
++    # Tuned on GB200 for H=2048/2560. Batch invariance pins num_warps because
++    # it changes the RMS reduction order.
++    num_warps = 4
++    if N <= 128 and not envs.VLLM_BATCH_INVARIANT:
++        num_warps = min(max(BLOCK_SIZE // 256, 4), 16 if N <= 64 else 8)
+     _hc_combine_norm_kernel[(N * hc_count,)](
+         block_output,
+         residual,
+@@ -578,6 +575,7 @@
+         EPS=eps,
+         BLOCK_SIZE=BLOCK_SIZE,
+         launch_pdl=current_platform.is_arch_support_pdl(),
++        num_warps=num_warps,
+     )
+     return out, y
+ 

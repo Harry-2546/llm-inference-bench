@@ -26,7 +26,8 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
 | `pc2/bench-2026-12-04/` | **Decode bottleneck work (12-03/04)**: step-time breakdown, about 30 configs and upstream PRs tested against an agent-workload replay, MTP K=3 vs K=4 (paired), why short benchmarks mislead on acceptance and the 24-call mini2, raw results |
-| `pc2/recipe-2026-12-04/` | **Current production recipe**: nightly `1b7ddf0ef7` + ported patches + SM120 HC small-M dispatch, MTP K=3, launch scripts and diffs |
+| `pc2/recipe-2026-12-08/` | **Current production recipe**: the 12-04 recipe + FP8 hyper-connection weights and small-linear bf16 GEMV for decode (12-07) + small TP all-gathers and the n-gram embedding all-reduce over FlashInfer PCIe IPC (12-08). Decode step 6.05 → 5.56 ms, diffs and alternated-restart results |
+| `pc2/recipe-2026-12-04/` | 12-04 production recipe: nightly `1b7ddf0ef7` + ported patches + SM120 HC small-M dispatch, MTP K=3, launch scripts and diffs |
 | `pc2/bench-2026-11-28/` | Speed tests of the 11-28 production config (quick/normal scripts), why the older pages' numbers differ |
 | `pc2/nopad-2026-11-28/` | Patch removing the b12x W4A16 MoE padding (160 → 192 per rank): diff, A/B, and the prefill bug in the first version with its fix ([flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147)). With the fix and an FC1 N tail: +5.1% single, +8.1% 8-way, 4 GB freed per card |
 | `pc2/fast-2026-11/` | **FP4-Local speed-up (2026-11-21)**: per-change A/B table, current launch script, reproducible patch build (4 unmerged upstream PRs + a KV-offload fix), probe/offload-check tools, all raw results |
@@ -47,7 +48,17 @@ Bugs and slowdowns we hit while serving this model, sent upstream (all open as o
 
 ## Headline results (all reproducible with these scripts)
 
-**Current (2026-12-04, nightly `1b7ddf0ef7` + ported patches + SM120 HC dispatch, MTP K=3; recipe in [`pc2/recipe-2026-12-04/`](pc2/recipe-2026-12-04/), tests in [`pc2/bench-2026-12-04/`](pc2/bench-2026-12-04/)):**
+**Current (2026-12-08, the 12-04 recipe + decode kernels + PCIe IPC collectives, MTP K=3, recipe and results in [`pc2/recipe-2026-12-08/`](pc2/recipe-2026-12-08/)):**
+
+| Metric | Value |
+|---|---|
+| Decode step at 2K context (alternated restarts) | 5.556 / 5.558 / 5.561 ms (12-07: 5.76–5.78, 12-04 config re-run on 12-07: 6.05–6.07) |
+| quick.py single / 8-way peak | 746 / 2,906 tok/s |
+| Explanatory text single / 8-way (normal.py) | 499 / 1,824 tok/s |
+| Creative story single / 8-way (normal.py) | 409 / 1,610 tok/s |
+| Quality | GSM8K 97.2, BFCL 93.0 / 96.0, IFEval prompt-strict 84.7, needle 9/9 at 32K / 128K / 460K |
+
+**2026-12-04 (nightly `1b7ddf0ef7` + ported patches + SM120 HC dispatch, MTP K=3; recipe in [`pc2/recipe-2026-12-04/`](pc2/recipe-2026-12-04/), tests in [`pc2/bench-2026-12-04/`](pc2/bench-2026-12-04/)):**
 
 | Metric | Value |
 |---|---|
