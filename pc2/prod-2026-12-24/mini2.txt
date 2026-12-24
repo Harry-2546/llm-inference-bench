@@ -1,0 +1,65 @@
+mini2-d23a-n83-r1-20261223_0800    step  4.584  acc 1.238  pooled  487.4  eq  488.2  reqs 24
+mini2-d23a-n83-r2-20261223_0822    step  4.599  acc 1.357  pooled  511.6  eq  512.4  reqs 24
+mini2-d23a-n83-r3-20261223_0844    step  4.588  acc 1.186  pooled  476.0  eq  476.5  reqs 24
+mini2-d23k-n101d-r1-20261223_1901  step  4.472  acc 1.320  pooled  518.1  eq  518.8  reqs 24
+mini2-d23k-n101d-r2-20261223_1923  step  4.466  acc 1.331  pooled  521.2  eq  522.0  reqs 24
+mini2-d23k-n101d-r3-20261223_1945  step  4.475  acc 1.352  pooled  524.7  eq  525.6  reqs 24
+mini2-d23n-n101d-r4-20261223_2120  step  4.478  acc 1.378  pooled  530.2  eq  531.1  reqs 24
+mini2-d23n-n101d-r5-20261223_2141  step  4.476  acc 1.369  pooled  528.4  eq  529.2  reqs 24
+mini2-d23n-n101d-r6-20261223_2203  step  4.471  acc 1.260  pooled  504.4  eq  505.4  reqs 24
+mini2-d23n-n101e-r1-20261223_2109  step  4.488  acc 1.494  pooled  554.8  eq  555.7  reqs 24
+mini2-d23n-n101e-r2-20261223_2130  step  4.475  acc 1.311  pooled  515.9  eq  516.6  reqs 24
+mini2-d23n-n101e-r3-20261223_2152  step  4.463  acc 1.305  pooled  515.7  eq  516.4  reqs 24
+mini2-d23p-n101e-r4-20261223_2259  step  4.470  acc 1.331  pooled  520.5  eq  521.4  reqs 24
+mini2-d23p-n101e-r5-20261223_2321  step  4.478  acc 1.386  pooled  532.2  eq  532.8  reqs 24
+== mini2-d23a-n83-r1: single peak 871.0  |  8-way peak 3661  |  prefill 16K 15828 tok/s
+== mini2-d23a-n83-r2: single peak 872.1  |  8-way peak 3615  |  prefill 16K 15834 tok/s
+== mini2-d23a-n83-r3: single peak 871.2  |  8-way peak 3656  |  prefill 16K 15866 tok/s
+== mini2-d23k-n101d-r1: single peak 903.2  |  8-way peak 4380  |  prefill 16K 15873 tok/s
+== mini2-d23k-n101d-r2: single peak 903.7  |  8-way peak 4163  |  prefill 16K 15808 tok/s
+== mini2-d23k-n101d-r3: single peak 904.3  |  8-way peak 4460  |  prefill 16K 15820 tok/s
+== mini2-d23n-n101d-r4: single peak 902.8  |  8-way peak 4050  |  prefill 16K 15860 tok/s
+== mini2-d23n-n101d-r5: single peak 902.9  |  8-way peak 4278  |  prefill 16K 15799 tok/s
+== mini2-d23n-n101d-r6: single peak 903.6  |  8-way peak 4102  |  prefill 16K 15770 tok/s
+== mini2-d23n-n101e-r1: single peak 904.0  |  8-way peak 4240  |  prefill 16K 15812 tok/s
+== mini2-d23n-n101e-r2: single peak 903.3  |  8-way peak 4162  |  prefill 16K 15816 tok/s
+== mini2-d23n-n101e-r3: single peak 903.6  |  8-way peak 4286  |  prefill 16K 15816 tok/s
+== mini2-d23p-n101e-r4: single peak 903.7  |  8-way peak 4123  |  prefill 16K 15858 tok/s
+== mini2-d23p-n101e-r5: single peak 902.8  |  8-way peak 4192  |  prefill 16K 15758 tok/s
+
+mini2-d24c-n103-r1-20261224_0636   step  4.417  acc 1.261  pooled  511.3  eq  511.9  reqs 24
+mini2-d24c-n101e-r9-20261224_0647  step  4.477  acc 1.395  pooled  534.1  eq  534.9  reqs 24
+mini2-d24c-n103-r2-20261224_0658   step  4.428  acc 1.365  pooled  532.9  eq  534.1  reqs 24
+mini2-d24c-n101e-r10-20261224_0709 step  4.471  acc 1.288  pooled  510.9  eq  511.7  reqs 24
+mini2-d24c-n103-r3-20261224_0720   step  4.403  acc 1.419  pooled  548.6  eq  549.4  reqs 24
+mini2-d24c-n101e-r11-20261224_0731 step  4.478  acc 1.345  pooled  522.8  eq  523.6  reqs 24
+mini2-d24i-n104-r1-20261224_0919   step  4.403  acc 1.450  pooled  555.6  eq  556.4  reqs 24
+mini2-d24i-n103-r4-20261224_0930   step  4.402  acc 1.382  pooled  540.1  eq  541.1  reqs 24
+mini2-d24i-n104-r2-20261224_0941   step  4.401  acc 1.491  pooled  565.4  eq  566.0  reqs 24
+mini2-d24i-n103-r5-20261224_0952   step  4.401  acc 1.344  pooled  531.8  eq  532.7  reqs 24
+mini2-d24i-n104-r3-20261224_1003   step  4.392  acc 1.387  pooled  542.8  eq  543.6  reqs 24
+mini2-d24i-n103-r6-20261224_1014   step  4.398  acc 1.334  pooled  530.0  eq  530.7  reqs 24
+mini2-d24p-n105-r1-20261224_1127   step  4.405  acc 1.357  pooled  534.1  eq  535.1  reqs 24
+mini2-d24p-n104-r4-20261224_1138   step  4.392  acc 1.337  pooled  531.1  eq  532.2  reqs 24
+mini2-d24p-n105-r2-20261224_1149   step  4.386  acc 1.363  pooled  537.8  eq  538.8  reqs 24
+mini2-d24p-n104-r5-20261224_1200   step  4.400  acc 1.399  pooled  544.3  eq  545.3  reqs 24
+mini2-d24p-n105-r3-20261224_1211   step  4.389  acc 1.349  pooled  534.2  eq  535.1  reqs 24
+mini2-d24p-n104-r6-20261224_1222   step  4.398  acc 1.339  pooled  531.1  eq  531.7  reqs 24
+== mini2-d24c-n103-r1: single peak 916.7  |  8-way peak 4470  |  prefill 16K 15844 tok/s
+== mini2-d24c-n101e-r9: single peak 903.8  |  8-way peak 4198  |  prefill 16K 15807 tok/s
+== mini2-d24c-n103-r2: single peak 917.2  |  8-way peak 4156  |  prefill 16K 15831 tok/s
+== mini2-d24c-n101e-r10: single peak 902.2  |  8-way peak 4107  |  prefill 16K 15810 tok/s
+== mini2-d24c-n103-r3: single peak 917.9  |  8-way peak 4150  |  prefill 16K 15822 tok/s
+== mini2-d24c-n101e-r11: single peak 903.7  |  8-way peak 4156  |  prefill 16K 15864 tok/s
+== mini2-d24i-n104-r1: single peak 920.0  |  8-way peak 4248  |  prefill 16K 15818 tok/s
+== mini2-d24i-n103-r4: single peak 918.0  |  8-way peak 4270  |  prefill 16K 15814 tok/s
+== mini2-d24i-n104-r2: single peak 919.6  |  8-way peak 4063  |  prefill 16K 15814 tok/s
+== mini2-d24i-n103-r5: single peak 917.5  |  8-way peak 4141  |  prefill 16K 15808 tok/s
+== mini2-d24i-n104-r3: single peak 920.3  |  8-way peak 4184  |  prefill 16K 15818 tok/s
+== mini2-d24i-n103-r6: single peak 918.3  |  8-way peak 4320  |  prefill 16K 15858 tok/s
+== mini2-d24p-n105-r1: single peak 921.1  |  8-way peak 4256  |  prefill 16K 15812 tok/s
+== mini2-d24p-n104-r4: single peak 920.0  |  8-way peak 4242  |  prefill 16K 15780 tok/s
+== mini2-d24p-n105-r2: single peak 922.3  |  8-way peak 4185  |  prefill 16K 15852 tok/s
+== mini2-d24p-n104-r5: single peak 919.2  |  8-way peak 4171  |  prefill 16K 15782 tok/s
+== mini2-d24p-n105-r3: single peak 921.2  |  8-way peak 4220  |  prefill 16K 15870 tok/s
+== mini2-d24p-n104-r6: single peak 918.5  |  8-way peak 4158  |  prefill 16K 15820 tok/s
