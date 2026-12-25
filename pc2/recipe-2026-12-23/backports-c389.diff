@@ -1,0 +1,1740 @@
+--- a/vllm/utils/gc_utils.py
++++ b/vllm/utils/gc_utils.py
+@@ -97,8 +97,11 @@
+ 
+     A gc cycle during stream capture can invalidate the captured graph, e.g.
+     a finalized Triton kernel unloads its module. Opt out with
+-    VLLM_ENABLE_CUDAGRAPH_GC=1.
++    VLLM_ENABLE_CUDAGRAPH_GC=1. The B12X programs launched during capture stay
++    loaded regardless, since the graphs outlive the objects that own them.
+     """
++    from vllm.utils.b12x import retain_b12x_programs_for_cudagraphs
++
+     gc_was_enabled = gc.isenabled()
+     gc.collect()
+     should_freeze = not envs.VLLM_ENABLE_CUDAGRAPH_GC
+@@ -106,7 +109,8 @@
+         gc.freeze()
+         gc.disable()
+     try:
+-        yield
++        with retain_b12x_programs_for_cudagraphs():
++            yield
+     finally:
+         if should_freeze:
+             try:
+--- a/vllm/utils/b12x.py
++++ b/vllm/utils/b12x.py
+@@ -4,15 +4,24 @@
+ 
+ import importlib
+ import importlib.util
+-from collections.abc import Callable, Hashable, Iterable
++from collections.abc import Callable, Hashable, Iterable, Iterator
++from contextlib import contextmanager
+ from dataclasses import dataclass, fields, is_dataclass
+ from types import ModuleType
+ from typing import TYPE_CHECKING, Any
+ 
+ import torch
+ 
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
++    from vllm.config.quantization import PhaseSpec
++    from vllm.model_executor.kernels.linear.phase_split import PhasePlans
++    from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
++
++logger = init_logger(__name__)
+ 
+ # Logical elements and encoded bytes per block.
+ B12X_BLOCK_CODECS = {"iq2_xs": (256, 74), "iq2_xxs": (256, 66), "q8_0": (32, 34)}
+@@ -46,6 +55,8 @@
+         "b12x.gemm.blockscaled",
+         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
+         "b12x._lib.intrinsics",
++        # TODO: Remove once B12X exposes program retention publicly.
++        "b12x._lib.compile_plan",
+         "b12x.gemm.mxfp8_linear",
+         "b12x.gemm.tensor_fp8_linear",
+         "b12x.moe.fused_moe",
+@@ -91,6 +102,33 @@
+     return _get_submodule("b12x.attention.paged")
+ 
+ 
++# Retention scopes of the B12X programs launched during CUDA graph capture.
++_CUDAGRAPH_PROGRAMS: list[object] = []
++
++
++@contextmanager
++def retain_b12x_programs_for_cudagraphs() -> Iterator[None]:
++    """Keep the B12X programs launched in this scope loaded for the process.
++
++    B12X holds compiled programs weakly and their CUDA libraries are unloaded
++    once a program is garbage collected, while captured CUDA graphs keep
++    launching the kernels.
++    """
++    compile_plan = _get_submodule("b12x._lib.compile_plan")
++    # FlashInfer ships B12X on every CUDA install and the retention scope hooks
++    # Triton launches, so it is limited to SM12x, where B12X kernels run.
++    if (
++        compile_plan is None
++        or not current_platform.is_cuda()
++        or not current_platform.is_device_capability_family(120)
++    ):
++        yield
++        return
++    with compile_plan.retain_compiled_programs() as retained:
++        yield
++    _CUDAGRAPH_PROGRAMS.append(retained)
++
++
+ def b12x_warmup_token_counts(
+     *,
+     max_tokens: int,
+@@ -177,3 +215,102 @@
+         return replacement
+     _copy_packed_tensors(current, replacement)
+     return current
++
++
++def b12x_activation_mode(mode: "QuantKey | None") -> str:
++    """b12x's name for activations in `mode`; None is unquantized."""
++    return "a16" if mode is None else "quantized"
++
++
++def plan_b12x_linear(
++    blockscaled: ModuleType,
++    packed: Any,
++    recipe: str,
++    phase: "PhaseSpec | None",
++    previous: "PhasePlans | None" = None,
++) -> "PhasePlans":
++    """Declare every serving shape of a packed b12x linear weight, with the
++    activations `phase` gives each call; None keeps BF16 activations. An
++    undeclared token count is prepared on first use, and that preparation
++    evicts kernels compiled earlier, including ones already captured in CUDA
++    graphs. `previous` is returned when nothing changed, e.g. on a weight
++    reload."""
++    from vllm.config import get_current_vllm_config
++    from vllm.model_executor.kernels.linear.phase_split import PhasePlans
++
++    capacity, capture_m = b12x_plan_capacity(get_current_vllm_config())
++    decode: QuantKey | None = None
++    prefill: QuantKey | None = None
++    cutoff = None
++    if phase is not None:
++        decode, prefill = phase.activation_modes()
++        cutoff = phase.max_decode_tokens
++        if (decode, prefill) != (None, None) and packed.padded_in_features % 128:
++            logger.warning_once(
++                "b12x %s keeps BF16 activations for input size %d, which is not "
++                "a multiple of 128",
++                recipe.upper(),
++                packed.padded_in_features,
++            )
++            decode = prefill = None
++        if cutoff is not None and cutoff >= capacity and decode is None:
++            # Every planned call is a decode call; larger ones (vision-encoder
++            # linears) run in capacity-sized chunks, so prefill never quantizes.
++            if prefill is not None:
++                logger.info_once(
++                    "max_decode_tokens=%d covers every step of at most %d "
++                    "tokens, so prefill activations stay unquantized",
++                    cutoff,
++                    capacity,
++                )
++            prefill = None
++    if decode == prefill:
++        cutoff = None
++    modes = (decode, prefill)
++    quantized = decode if decode is not None else prefill
++    common = dict(
++        recipe=recipe,
++        in_features=packed.in_features,
++        padded_in_features=packed.padded_in_features,
++        out_features=packed.out_features,
++        # The A16 regimes of NVFP4 plans with quantized ones take an unused
++        # activation scale.
++        activation_scale_available=recipe == "nvfp4" and quantized is not None,
++        global_scale_kind=getattr(packed, "global_scale_kind", None),
++    )
++    query = blockscaled.BlockscaledQuery(
++        num_tokens=capacity, activation_mode=b12x_activation_mode(quantized), **common
++    )
++    if (
++        previous is not None
++        and previous.key == query
++        and (previous.modes, previous.cutoff) == (modes, cutoff)
++    ):
++        return previous
++    exact_m = list(capture_m)
++    if decode is not None and prefill is None:
++        # plan_regimes only forces A16 up to a row count, so quantized decode
++        # calls get their own plan.
++        assert cutoff is not None
++        plan = blockscaled.plan_regimes(
++            blockscaled.BlockscaledQuery(
++                num_tokens=capacity,
++                activation_mode=b12x_activation_mode(None),
++                **common,
++            ),
++            exact_m=tuple(m for m in exact_m if m > cutoff),
++        )
++        decode_tokens = min(cutoff, capacity)
++        decode_plan = blockscaled.plan_regimes(
++            blockscaled.BlockscaledQuery(
++                num_tokens=decode_tokens,
++                activation_mode=b12x_activation_mode(decode),
++                **common,
++            ),
++            exact_m=tuple(m for m in exact_m if m < decode_tokens),
++        )
++        return PhasePlans(query, capacity, modes, cutoff, plan, decode_plan)
++    plan = blockscaled.plan_regimes(
++        query, exact_m=tuple(exact_m), a16_max_tokens=cutoff or 0
++    )
++    return PhasePlans(query, capacity, modes, cutoff, plan)
+--- a/vllm/config/quantization.py
++++ b/vllm/config/quantization.py
+@@ -6,7 +6,7 @@
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from dataclasses import field
+-from typing import Annotated, Any, cast
++from typing import Annotated, Any, Literal, cast
+ 
+ import regex as re
+ from pydantic import (
+@@ -37,6 +37,7 @@
+     kMxfp4Static,
+     kMxfp8Dynamic,
+     kMxfp8Static,
++    kNvfp4DynamicTensor,
+     kNvfp4DynamicToken,
+     kNvfp4Static,
+ )
+@@ -87,6 +88,14 @@
+         ) from None
+ 
+ 
++# Activation keys of PhaseSpec formats; None is unquantized.
++_PHASE_ACTIVATION_KEYS: dict[str, QuantKey | None] = {
++    "unquantized": None,
++    "nvfp4": kNvfp4DynamicTensor,
++    "mxfp8": kMxfp8Dynamic,
++}
++
++
+ # Stop pydantic from introspecting QuantKey: it transitively contains a
+ # NamedTuple with `ClassVar[GroupShape]` declarations that pydantic refuses.
+ QuantKeyField = Annotated[
+@@ -111,6 +120,76 @@
+ 
+ 
+ @config
++class PhaseSpec:
++    """Activation formats for decode and prefill, served from one weight copy.
++
++    A linear call with at most `max_decode_tokens` input rows (normally the
++    tokens scheduled in the step, after CUDA graph padding) uses `decode`;
++    larger calls use `prefill`. The two may differ in precision but not in
++    quantized format: a phase applies to NVFP4 linears when it uses "nvfp4" or
++    only "unquantized", and to MXFP8 linears when it uses "mxfp8" or only
++    "unquantized".
++    """
++
++    prefill: Literal["unquantized", "nvfp4", "mxfp8"] | None = None
++    """Activations of large calls (required)."""
++
++    decode: Literal["unquantized", "nvfp4", "mxfp8"] = "unquantized"
++    """Activations of small calls: "unquantized" (default) keeps the model
++    dtype."""
++
++    max_decode_tokens: int | None = Field(default=None, ge=1)
++    """Largest call, in rows, that uses `decode`. Required when `decode` and
++    `prefill` differ."""
++
++    scale: Literal["dynamic_tensor"] | None = None
++    """Global scale of NVFP4 activations: "dynamic_tensor", the default with
++    "nvfp4", shares one scale per call, computed from the absolute maximum of
++    its rows. MXFP8 activations only have per-block scales; leave it unset."""
++
++    @model_validator(mode="after")
++    def _validate_formats(self) -> "PhaseSpec":
++        if self.prefill is None:
++            raise ValueError("phase.prefill is required")
++        if self.decode != self.prefill and self.max_decode_tokens is None:
++            raise ValueError(
++                "phase.max_decode_tokens is required when decode and prefill differ"
++            )
++        quantized = {self.decode, self.prefill} - {"unquantized"}
++        if len(quantized) > 1:
++            raise ValueError(
++                f"phase.decode={self.decode} and phase.prefill={self.prefill} "
++                "need two weight copies; use one quantized format or unquantized"
++            )
++        if "nvfp4" in quantized:
++            self.scale = self.scale or "dynamic_tensor"
++        elif self.scale is not None:
++            raise ValueError("phase.scale only applies to nvfp4 activations")
++        return self
++
++    @property
++    def quantized_format(self) -> str | None:
++        """The quantized activation format the phase uses, if any."""
++        return next(
++            (f for f in (self.decode, self.prefill) if f != "unquantized"), None
++        )
++
++    def activation_modes(self) -> tuple[QuantKey | None, QuantKey | None]:
++        """(decode, prefill) activation keys; None is unquantized."""
++        assert self.prefill is not None
++        return (
++            _PHASE_ACTIVATION_KEYS[self.decode],
++            _PHASE_ACTIVATION_KEYS[self.prefill],
++        )
++
++    def __str__(self) -> str:
++        return (
++            f"decode={self.decode}, prefill={self.prefill}, "
++            f"max_decode_tokens={self.max_decode_tokens}, scale={self.scale}"
++        )
++
++
++@config
+ class QuantSpec:
+     """Quantization spec for one layer kind (linear or MoE).
+ 
+@@ -133,6 +212,11 @@
+     unchanged up to quantization error, which the rotation shrinks by spreading
+     outliers across each block. Linear layers only; validated with MXFP4."""
+ 
++    phase: PhaseSpec | None = None
++    """Separate decode and prefill activation formats for one weight copy.
++    Linear only; mutually exclusive with `activation`. Online-quantized linears
++    only support it with MXFP8 weights."""
++
+     fields_set: frozenset[str] = field(init=False, repr=False, compare=False)
+     """Names explicitly provided when constructing this spec."""
+ 
+@@ -161,6 +245,10 @@
+         # `None` means "no rotation", so a set size is always explicit.
+         if self.hadamard_size is not None:
+             fields_set.add("hadamard_size")
++        if self.phase is not None:
++            if self.activation is not None:
++                raise ValueError("phase and activation are mutually exclusive")
++            fields_set.add("phase")
+         self.fields_set = frozenset(fields_set)
+ 
+     def __str__(self) -> str:
+@@ -262,6 +350,11 @@
+                     f"targets[{pattern}] must be an online shorthand name or "
+                     f"a quantization spec, got {type(target).__name__}"
+                 )
++            if isinstance(target, QuantSpec) and target.phase is not None:
++                raise ValueError(
++                    f"targets[{pattern}].phase is not supported; set it in "
++                    "quantization_config.linear.phase"
++                )
+             if pattern.startswith("re:"):
+                 try:
+                     re.compile(pattern[3:])
+@@ -273,6 +366,12 @@
+         return targets
+ 
+     @model_validator(mode="after")
++    def _validate_moe_phase(self) -> "QuantizationConfigArgs":
++        if self.moe is not None and self.moe.phase is not None:
++            raise ValueError("quantization_config.moe.phase is not supported")
++        return self
++
++    @model_validator(mode="after")
+     def _validate_exclusivity(self) -> "QuantizationConfigArgs":
+         if self.lm_head is not None and self.draft_lm_head is not None:
+             raise ValueError(
+--- a/vllm/model_executor/layers/quantization/online/base.py
++++ b/vllm/model_executor/layers/quantization/online/base.py
+@@ -363,6 +363,16 @@
+                 "supported: "
+                 f"{sorted(c.__name__ for c in _ONLINE_HADAMARD_LINEAR_METHODS)}"
+             )
++        # Online MXFP8 linears select their kernel through
++        # init_mxfp8_linear_kernel, which raises if that kernel cannot serve
++        # the phase (today only b12x on SM12x can). Other online methods pick
++        # their own kernels.
++        if spec.phase is not None and cls is not Mxfp8OnlineLinearMethod:
++            raise NotImplementedError(
++                f"quantization_config.linear.phase ({spec.phase}) is not "
++                f"supported for online {cls.__name__}; of the online methods, "
++                "only MXFP8 (--quantization mxfp8) supports it"
++            )
+         return cls
+ 
+     def resolve_quant_method_cls(
+--- a/vllm/model_executor/layers/quantization/utils/quant_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/quant_utils.py
+@@ -232,6 +232,9 @@
+ kNvfp4DynamicToken = QuantKey(
+     FP4_DTYPE, scale=kNvfp4DynamicGroupScale, scale2=kDynamicTokenScale
+ )
++kNvfp4DynamicTensor = QuantKey(
++    FP4_DTYPE, scale=kNvfp4DynamicGroupScale, scale2=kDynamicTensorScale
++)
+ 
+ 
+ def is_dynamic_per_token_outer_scale(key: QuantKey | None) -> bool:
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -201,6 +201,19 @@
+         if online_args is None:
+             return checkpoint_config
+         assert isinstance(online_args, QuantizationConfigArgs)
++        linear = online_args.linear
++        if (
++            online_args.moe is None
++            and online_args.targets is None
++            and linear is not None
++            and linear.weight is None
++            and linear.activation is None
++            and linear.hadamard_size is None
++            and linear.phase is not None
++        ):
++            # A phase alone changes how the checkpoint's linears run, not
++            # what they hold; kernel selection reads it from model_config.
++            return checkpoint_config
+ 
+         checkpoint_config.online_quantization_config = OnlineQuantizationConfig(
+             online_args
+--- /dev/null
++++ b/vllm/model_executor/kernels/linear/phase_split.py
+@@ -0,0 +1,335 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Per-phase activation formats for linear layers (`QuantSpec.phase`).
++
++A kernel serving several activation formats from one weight copy implements
++`DualActivationKernel`. The kernel oracle sets its `phase`, and the kernel
++then picks the format per call from the input row count. Under torch.compile
++the choice runs inside the `vllm::phase_split_linear` op: vLLM compiles with
++dynamic shapes, so a Python branch on the row count in traced code would be
++fixed for every size.
++"""
++
++from __future__ import annotations
++
++import weakref
++from collections.abc import Iterable
++from dataclasses import dataclass
++from typing import Generic, TypeVar
++
++import torch
++
++import vllm.envs as envs
++from vllm.config import get_current_vllm_config
++from vllm.config.quantization import PhaseSpec
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    QuantKey,
++    kNvfp4DynamicTensor,
++)
++from vllm.platforms import current_platform
++from vllm.utils import torch_utils
++from vllm.utils.torch_utils import (
++    LayerNameType,
++    _encode_layer_name,
++    _resolve_layer_name,
++    direct_register_custom_op,
++)
++
++ActivationMode = QuantKey | None
++"""An activation format a kernel computes with; None is unquantized."""
++
++_KernelT = TypeVar("_KernelT")
++_PlanT = TypeVar("_PlanT")
++
++_OPTION = "quantization_config.linear.phase"
++
++# Phase-split layers by name, for vllm::phase_split_linear. The name reaches
++# the op as a hoisted LayerName graph input, like the layer names of vLLM's
++# attention and MoE ops, so a compiled region that vLLM reuses for several
++# layers (e.g. multimodal encoder blocks) resolves each one. Unlike the forward
++# context, the registry also covers graphs that run outside a forward pass.
++_LAYERS: weakref.WeakValueDictionary[str, torch.nn.Module] = (
++    weakref.WeakValueDictionary()
++)
++
++
++def _register_layer(layer: torch.nn.Module) -> str:
++    """Name `layer` uniquely among live phase-split layers: its prefix, or
++    its class name without one, plus the first free `#n` suffix when another
++    live layer holds that name."""
++    name = layer.__dict__.get("phase_split_layer_name")
++    if name is not None and _LAYERS.get(name) is layer:
++        return name
++    base = getattr(layer, "prefix", "") or type(layer).__name__
++    name, n = base, 0
++    while _LAYERS.get(name, layer) is not layer:
++        n += 1
++        name = f"{base}#{n}"
++    _LAYERS[name] = layer
++    return name
++
++
++def has_phase_split_layers() -> bool:
++    """Whether any live layer is served by a phase split."""
++    return len(_LAYERS) > 0
++
++
++class DualActivationKernel:
++    """Mixin for linear kernels that serve every format in
++    `activation_modes()` from one weight copy.
++
++    The kernel oracle sets `phase` before `process_weights_after_loading`,
++    which prepares each phase's shapes and calls `register_phase_layer`.
++    With a phase, `apply_weights` runs `apply_phase`.
++    """
++
++    phase: PhaseSpec | None = None
++
++    @classmethod
++    def activation_modes(cls) -> frozenset[ActivationMode]:
++        raise NotImplementedError
++
++    def apply_mode(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++        *,
++        mode: ActivationMode,
++    ) -> torch.Tensor:
++        """Run the GEMM with activations in `mode`."""
++        raise NotImplementedError
++
++    def phase_mode(self, rows: int) -> ActivationMode:
++        """Activations of a call with `rows` rows: `phase.decode` up to
++        `phase.max_decode_tokens`, or for every call when it is unset. Under
++        CUDA graphs the rows are the padded capture size."""
++        assert self.phase is not None
++        decode, prefill = self.phase.activation_modes()
++        cutoff = self.phase.max_decode_tokens
++        return decode if cutoff is None or rows <= cutoff else prefill
++
++    def register_phase_layer(self, layer: torch.nn.Module) -> None:
++        """Let `vllm::phase_split_linear` find `layer`."""
++        layer.phase_split_kernel = self
++        layer.phase_split_layer_name = _register_layer(layer)
++
++    def apply_phase(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        """`apply_weights` with a phase."""
++        out_features = layer.output_size_per_partition
++        x_2d = x.reshape(-1, x.shape[-1])
++        if torch.compiler.is_compiling():
++            output = torch.ops.vllm.phase_split_linear(
++                x_2d,
++                bias,
++                _encode_layer_name(layer.phase_split_layer_name),
++                out_features,
++            )
++        else:
++            # Eager calls, including ones outside a forward pass such as MLA
++            # weight dequantization, pick the phase here.
++            mode = self.phase_mode(x_2d.shape[0])
++            output = self.apply_mode(layer, x_2d, bias, mode=mode)
++        return output.view(*x.shape[:-1], out_features)
++
++
++@dataclass(frozen=True)
++class PhasePlans(Generic[_PlanT]):
++    """A kernel's prepared plans for one weight under a phase.
++
++    `modes` are the (decode, prefill) activations the plans serve; a phase
++    that quantizes can still get None for a layer the kernel cannot quantize.
++    Calls with at most `cutoff` rows, or every call when it is None, are
++    decode calls. `capacity` is the largest planned call, and `key` says
++    what the plans were prepared for, so a reload with an equal key keeps them.
++    """
++
++    key: object
++    capacity: int
++    modes: tuple[ActivationMode, ActivationMode]
++    cutoff: int | None
++    plan: _PlanT
++    # For kernels whose plan cannot serve quantized decode calls together with
++    # unquantized prefill calls.
++    decode_plan: _PlanT | None = None
++
++    @property
++    def plans(self) -> tuple[_PlanT, ...]:
++        return (
++            (self.plan,) if self.decode_plan is None else (self.plan, self.decode_plan)
++        )
++
++    @property
++    def quantized_mode(self) -> ActivationMode:
++        """The quantized activations the plans serve, if any."""
++        decode, prefill = self.modes
++        return decode if decode is not None else prefill
++
++    def select(self, rows: int, mode: ActivationMode) -> tuple[_PlanT, ActivationMode]:
++        """The plan of a call with `rows` rows in `mode`, and the
++        activations it runs with: None where the plans do not quantize."""
++        decode = self.cutoff is None or rows <= self.cutoff
++        if self.modes[0 if decode else 1] is None:
++            mode = None
++        if mode is not None and self.decode_plan is not None:
++            return self.decode_plan, mode
++        return self.plan, mode
++
++
++def _check_batch_invariance(phase: PhaseSpec) -> None:
++    """Checked before kernel support: VLLM_BATCH_INVARIANT selects its own
++    NVFP4 kernels, which would otherwise be reported as unable to serve the
++    phase."""
++    decode, prefill = phase.activation_modes()
++    if envs.VLLM_BATCH_INVARIANT and (
++        decode != prefill or kNvfp4DynamicTensor in (decode, prefill)
++    ):
++        raise ValueError(
++            f"{_OPTION} makes outputs depend on the rows in a step and is not "
++            "supported with VLLM_BATCH_INVARIANT"
++        )
++
++
++def _check_phase_split_config(phase: PhaseSpec) -> None:
++    """NVFP4 activations share one scale per call, so uninitialized padding
++    rows (CUDA graphs, data parallelism) must never reach it."""
++    decode, prefill = phase.activation_modes()
++    shares_scale = kNvfp4DynamicTensor in (decode, prefill)
++    config = get_current_vllm_config()
++    if not torch_utils._USE_LAYERNAME:
++        # A plain-string layer name is baked into the graph, so a compiled
++        # graph reused for other layers (encoder blocks, or another engine's
++        # model loaded from the compile cache) would resolve the wrong ones.
++        raise ValueError(
++            f"{_OPTION} requires LayerName layer names "
++            "(VLLM_USE_LAYERNAME=1, the default on torch >= 2.11)"
++        )
++    if not shares_scale:
++        return
++    compilation = config.compilation_config
++    max_capture_size = max(
++        [
++            *(compilation.cudagraph_capture_sizes or []),
++            *compilation.decoder_replay_cudagraph_capture_sizes,
++        ],
++        default=0,
++    )
++    if decode != prefill and prefill == kNvfp4DynamicTensor:
++        assert phase.max_decode_tokens is not None
++        if phase.max_decode_tokens < max_capture_size:
++            raise ValueError(
++                f"{_OPTION}.max_decode_tokens={phase.max_decode_tokens} is below "
++                f"the largest CUDA graph capture size {max_capture_size}"
++            )
++    # NVFP4 decode calls run in CUDA graphs and take their scale from the rows
++    # the runner marks as real; V2 only marks them with this flag.
++    if decode == kNvfp4DynamicTensor and not envs.VLLM_MOE_SKIP_PADDING:
++        raise ValueError(
++            f"{_OPTION} with decode=nvfp4 requires VLLM_MOE_SKIP_PADDING=1, which "
++            "marks the CUDA graph padding rows"
++        )
++    if (
++        config.parallel_config.data_parallel_size > 1
++        or config.parallel_config.enable_elastic_ep
++        or config.compilation_config.cudagraph_mm_encoder
++    ):
++        raise ValueError(
++            f"{_OPTION} does not support data parallelism or encoder CUDA graphs"
++        )
++    # One request's activations set the scale for every request in the step,
++    # so clients must not supply them directly.
++    model_config = config.model_config
++    mm_config = getattr(model_config, "multimodal_config", None)
++    if getattr(model_config, "enable_prompt_embeds", False) or getattr(
++        mm_config, "enable_mm_embeds", False
++    ):
++        raise ValueError(
++            f"{_OPTION} with NVFP4 does not support client-supplied prompt or "
++            "multimodal embeddings"
++        )
++
++
++def padding_rows(num_rows: int) -> torch.Tensor | None:
++    """Mask of the CUDA graph and data parallel padding rows of a call over
++    the tokens of a step, which may hold uninitialized memory. None when the
++    runner does not mark them, or the call has other rows. The mask is a
++    persistent buffer, so CUDA graphs read the current step's values."""
++    if not (envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available()):
++        return None
++    is_padding = get_forward_context().is_padding
++    if is_padding is None or is_padding.shape[0] != num_rows:
++        return None
++    return is_padding
++
++
++def _serves(kernel_cls: type, phase: PhaseSpec) -> bool:
++    return (
++        issubclass(kernel_cls, DualActivationKernel)
++        and set(phase.activation_modes()) <= kernel_cls.activation_modes()
++    )
++
++
++def maybe_phase_split(
++    kernel: _KernelT,
++    phase: PhaseSpec | None,
++    weight: str,
++    candidates: Iterable[type] = (),
++) -> _KernelT:
++    """Set `kernel`'s phase, or raise if it cannot serve both phases from
++    one weight copy. `candidates` are named in the error when they can."""
++    if phase is None:
++        return kernel
++    _check_batch_invariance(phase)
++    if not (isinstance(kernel, DualActivationKernel) and _serves(type(kernel), phase)):
++        capable = [cls.__name__ for cls in candidates if _serves(cls, phase)]
++        selected = (
++            " (selected by VLLM_BATCH_INVARIANT)" if envs.VLLM_BATCH_INVARIANT else ""
++        )
++        raise NotImplementedError(
++            f"{_OPTION} ({phase}) with weight={weight} on "
++            f"{current_platform.device_name}: {type(kernel).__name__}{selected} "
++            "cannot serve it from one weight copy. Kernels that can, where supported "
++            f"(--linear-backend b12x): {', '.join(capable) or 'none'}."
++        )
++    _check_phase_split_config(phase)
++    kernel.phase = phase
++    return kernel
++
++
++def _phase_split_linear(
++    x: torch.Tensor,
++    bias: torch.Tensor | None,
++    layer_name: LayerNameType,
++    out_features: int,
++) -> torch.Tensor:
++    layer = _LAYERS[_resolve_layer_name(layer_name)]
++    kernel = layer.phase_split_kernel
++    output = kernel.apply_mode(layer, x, bias, mode=kernel.phase_mode(x.shape[0]))
++    if output.shape != (x.shape[0], out_features):
++        raise RuntimeError(
++            f"{type(kernel).__name__} returned shape "
++            f"{tuple(output.shape)}, expected {(x.shape[0], out_features)}"
++        )
++    return output
++
++
++def _phase_split_linear_fake(
++    x: torch.Tensor,
++    bias: torch.Tensor | None,
++    layer_name: LayerNameType,
++    out_features: int,
++) -> torch.Tensor:
++    return x.new_empty((x.shape[0], out_features))
++
++
++direct_register_custom_op(
++    op_name="phase_split_linear",
++    op_func=_phase_split_linear,
++    fake_impl=_phase_split_linear_fake,
++)
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -137,6 +137,8 @@
+     "use_confidence_head",
+     "draft_early_exit",
+     "draft_lm_head_quantization",
++    "draft_token_map_static_rows",
++    "draft_token_map_dynamic_rows",
+     "target_lm_head_quantization",
+     "index_share_for_mtp_iteration",
+     "xpress_topc",
+@@ -548,6 +550,17 @@
+     `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
+     `quantization_config.draft_lm_head` sets it. The target verifies with its
+     own head, so only the acceptance length can change."""
++    draft_token_map_static_rows: int | None = Field(default=None, ge=1)
++    """Draft from the first N rows of the shared lm_head, as an NVFP4 copy,
++    instead of the full vocabulary. BPE tokenizers give the frequent tokens
++    the low ids. The target verifies with its full head, so only the
++    acceptance length can change. MTP drafters with an unquantized fp16/bf16
++    lm_head. Under tensor parallelism the rows are split over the ranks."""
++    draft_token_map_dynamic_rows: int | None = Field(default=None, ge=1)
++    """Rows outside `draft_token_map_static_rows` picked per draft token by a
++    rank-256 projection of the lm_head, which recovers acceptance on traffic
++    the static rows miss (e.g. other languages). Needs a bf16 lm_head, SM12x
++    and FlashInfer."""
+     target_lm_head_quantization: Literal["fp8"] | None = None
+     """Compute the target's logits on the quantized lm_head copy that
+     `draft_lm_head_quantization`, which must be "fp8", gives the drafter,
+@@ -786,6 +799,8 @@
+             "code_revision",
+             "index_share_for_mtp_iteration",
+             "draft_lm_head_quantization",
++            "draft_token_map_static_rows",
++            "draft_token_map_dynamic_rows",
+             "target_lm_head_quantization",
+             "use_local_argmax_reduction",
+             "prompt_lookup_max",
+--- a/vllm/model_executor/models/deepseek_eagle3.py
++++ b/vllm/model_executor/models/deepseek_eagle3.py
+@@ -11,6 +11,7 @@
+ 
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig, get_current_vllm_config
++from vllm.model_executor.layers.draft_vocab import DraftVocab
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -304,14 +305,9 @@
+         self.logits_processor = LogitsProcessor(
+             self.config.draft_vocab_size, scale=logit_scale
+         )
+-        target_vocab_size = vllm_config.model_config.get_vocab_size()
+-        if self.config.draft_vocab_size != target_vocab_size:
+-            self.draft_id_to_target_id = nn.Parameter(
+-                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+-                requires_grad=False,
+-            )
+-        else:
+-            self.draft_id_to_target_id = None
++        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
++        # Registers the parameter on this module for the weight loader.
++        self.draft_id_to_target_id = self.draft_vocab.draft_id_to_target_id
+ 
+     def embed_input_ids(
+         self,
+@@ -334,25 +330,7 @@
+         self,
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor | None:
+-        logits = self.logits_processor(self.lm_head, hidden_states)
+-        if self.draft_id_to_target_id is None:
+-            assert logits.shape[1] == self.config.vocab_size, (
+-                "Expected logits to have shape "
+-                f"(*, {self.config.vocab_size}), but got {logits.shape}"
+-            )
+-            return logits
+-
+-        base = torch.arange(self.config.draft_vocab_size, device=logits.device)
+-        targets = base + self.draft_id_to_target_id
+-        logits_new = logits.new_full(
+-            (
+-                logits.shape[0],
+-                self.config.vocab_size,
+-            ),
+-            float("-inf"),
+-        )
+-        logits_new[:, targets] = logits
+-        return logits_new
++        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
+ 
+     def combine_hidden_states(
+         self,
+--- a/vllm/model_executor/models/gemma4_dspark.py
++++ b/vllm/model_executor/models/gemma4_dspark.py
+@@ -11,6 +11,7 @@
+ from vllm import _custom_ops as ops
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
++from vllm.model_executor.layers.draft_vocab import DraftVocab
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import ColumnParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -324,7 +325,8 @@
+             self.config.vocab_size,
+             soft_cap=getattr(self.config, "final_logit_softcapping", None),
+         )
+-        self.draft_id_to_target_id = None
++        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
++        self.draft_id_to_target_id = self.draft_vocab.draft_id_to_target_id
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         stacked = [("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1)]
+--- a/vllm/model_executor/models/interfaces.py
++++ b/vllm/model_executor/models/interfaces.py
+@@ -51,6 +51,7 @@
+     from vllm.config.multimodal import VideoPruningMethod
+     from vllm.inputs import PromptType, TokensPrompt
+     from vllm.lora.model_manager import LoRAModelManager
++    from vllm.model_executor.layers.draft_vocab import DraftVocab
+     from vllm.model_executor.layers.fused_moe import MoERunner
+     from vllm.model_executor.layers.logits_processor import LogitsProcessor
+     from vllm.model_executor.layers.mamba.mamba_utils import (
+@@ -1698,6 +1699,7 @@
+         `self.logits_processor`: LogitsProcessor
+         `self.lm_head`: ParallelLMHead
+         `self.draft_id_to_target_id` (optional): nn.Parameter
++        `self.draft_vocab` (optional): DraftVocab, used instead when present
+     """
+ 
+     logits_processor: "LogitsProcessor"
+@@ -1705,6 +1707,9 @@
+ 
+     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         """Vocab-parallel argmax with optional D2T remapping."""
++        draft_vocab: DraftVocab | None = getattr(self, "draft_vocab", None)
++        if draft_vocab is not None:
++            return draft_vocab.get_top_tokens(self.lm_head, hidden_states)
+         top = self.logits_processor.get_top_tokens(
+             self.lm_head,
+             hidden_states,
+--- a/vllm/model_executor/models/llama_eagle3.py
++++ b/vllm/model_executor/models/llama_eagle3.py
+@@ -11,6 +11,7 @@
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.draft_vocab import DraftVocab
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -335,14 +336,9 @@
+         self.logits_processor = LogitsProcessor(
+             self.config.draft_vocab_size, scale=logit_scale
+         )
+-        target_vocab_size = vllm_config.model_config.get_vocab_size()
+-        if self.config.draft_vocab_size != target_vocab_size:
+-            self.draft_id_to_target_id = nn.Parameter(
+-                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+-                requires_grad=False,
+-            )
+-        else:
+-            self.draft_id_to_target_id = None
++        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
++        # Registers the parameter on this module for the weight loader.
++        self.draft_id_to_target_id = self.draft_vocab.draft_id_to_target_id
+ 
+     def embed_input_ids(
+         self,
+@@ -365,25 +361,7 @@
+         self,
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor | None:
+-        logits = self.logits_processor(self.lm_head, hidden_states)
+-        if self.draft_id_to_target_id is None:
+-            assert logits.shape[1] == self.config.vocab_size, (
+-                "Expected logits to have shape "
+-                f"(*, {self.config.vocab_size}), but got {logits.shape}"
+-            )
+-            return logits
+-
+-        base = torch.arange(self.config.draft_vocab_size, device=logits.device)
+-        targets = base + self.draft_id_to_target_id
+-        logits_new = logits.new_full(
+-            (
+-                logits.shape[0],
+-                self.config.vocab_size,
+-            ),
+-            float("-inf"),
+-        )
+-        logits_new[:, targets] = logits
+-        return logits_new
++        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
+ 
+     def combine_hidden_states(
+         self,
+--- a/vllm/model_executor/models/qwen3_5_mtp.py
++++ b/vllm/model_executor/models/qwen3_5_mtp.py
+@@ -11,6 +11,7 @@
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig
+ from vllm.distributed import tensor_model_parallel_all_gather
++from vllm.model_executor.layers.draft_vocab import DraftVocab
+ from vllm.model_executor.layers.linear import ColumnParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -221,6 +222,7 @@
+             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
++        self.draft_vocab = DraftVocab(self.logits_processor, config.vocab_size)
+ 
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+@@ -276,7 +278,7 @@
+         hidden_states: torch.Tensor,
+         spec_step_idx: int = 0,
+     ) -> torch.Tensor | None:
+-        return self.logits_processor(self.lm_head, hidden_states)
++        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
+ 
+     def get_top_tokens(
+         self,
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -18,6 +18,7 @@
+ )
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention import Attention
++from vllm.model_executor.layers.draft_vocab import draft_logits_to_target
+ from vllm.model_executor.layers.attention.attention import get_attention_context
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import (
+@@ -1146,17 +1147,9 @@
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor | None:
+         logits = self.logits_processor(self.lm_head, hidden_states)
+-        if self.draft_id_to_target_id is None:
+-            return logits
+-
+-        base = torch.arange(self.config.draft_vocab_size, device=logits.device)
+-        targets = base + self.draft_id_to_target_id
+-        logits_new = logits.new_full(
+-            (logits.shape[0], self.config.vocab_size),
+-            float("-inf"),
++        return draft_logits_to_target(
++            logits, self.draft_id_to_target_id, self.config.vocab_size
+         )
+-        logits_new[:, targets] = logits
+-        return logits_new
+ 
+     def precompute_and_store_context_kv(
+         self,
+--- a/vllm/model_executor/models/qwen3_dspark.py
++++ b/vllm/model_executor/models/qwen3_dspark.py
+@@ -21,6 +21,7 @@
+ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig
++from vllm.model_executor.layers.draft_vocab import draft_ids_to_target
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+@@ -286,9 +287,7 @@
+ 
+     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
+         # Map draft-vocab ids to target ids (identity for full-vocab drafts).
+-        if self.draft_id_to_target_id is None:
+-            return draft_ids
+-        return draft_ids + self.draft_id_to_target_id[draft_ids]
++        return draft_ids_to_target(draft_ids, self.draft_id_to_target_id)
+ 
+     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+         return self.model.markov_head.embed(token_ids)
+--- a/vllm/model_executor/models/qwen3_eagle3.py
++++ b/vllm/model_executor/models/qwen3_eagle3.py
+@@ -10,6 +10,7 @@
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.draft_vocab import DraftVocab
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -314,14 +315,9 @@
+         self.logits_processor = LogitsProcessor(
+             self.config.draft_vocab_size, scale=logit_scale
+         )
+-        target_vocab_size = vllm_config.model_config.get_vocab_size()
+-        if self.config.draft_vocab_size != target_vocab_size:
+-            self.draft_id_to_target_id = nn.Parameter(
+-                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+-                requires_grad=False,
+-            )
+-        else:
+-            self.draft_id_to_target_id = None
++        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
++        # Registers the parameter on this module for the weight loader.
++        self.draft_id_to_target_id = self.draft_vocab.draft_id_to_target_id
+ 
+     def embed_input_ids(
+         self,
+@@ -344,25 +340,7 @@
+         self,
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor | None:
+-        logits = self.logits_processor(self.lm_head, hidden_states)
+-        if self.draft_id_to_target_id is None:
+-            assert logits.shape[1] == self.config.vocab_size, (
+-                "Expected logits to have shape "
+-                f"(*, {self.config.vocab_size}), but got {logits.shape}"
+-            )
+-            return logits
+-
+-        base = torch.arange(self.config.draft_vocab_size, device=logits.device)
+-        targets = base + self.draft_id_to_target_id
+-        logits_new = logits.new_full(
+-            (
+-                logits.shape[0],
+-                self.config.vocab_size,
+-            ),
+-            float("-inf"),
+-        )
+-        logits_new[:, targets] = logits
+-        return logits_new
++        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
+ 
+     def combine_hidden_states(
+         self,
+--- a/vllm/models/qwen3_5/nvidia/mtp.py
++++ b/vllm/models/qwen3_5/nvidia/mtp.py
+@@ -11,6 +11,7 @@
+ from vllm.config import VllmConfig
+ from vllm.distributed import tensor_model_parallel_all_gather
+ from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms
++from vllm.model_executor.layers.draft_vocab import DraftVocab
+ from vllm.model_executor.layers.linear import ColumnParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -188,6 +189,7 @@
+             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
++        self.draft_vocab = DraftVocab(self.logits_processor, config.vocab_size)
+ 
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+@@ -243,7 +245,7 @@
+         hidden_states: torch.Tensor,
+         spec_step_idx: int = 0,
+     ) -> torch.Tensor | None:
+-        return self.logits_processor(self.lm_head, hidden_states)
++        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
+ 
+     def get_top_tokens(
+         self,
+--- a/vllm/utils/flashinfer.py
++++ b/vllm/utils/flashinfer.py
+@@ -172,6 +172,13 @@
+ 
+ 
+ @functools.cache
++def has_flashinfer_gemv_bf16_fp4_gather() -> bool:
++    """Return whether FlashInfer exposes the gathered-row NVFP4 GEMV."""
++    mod = _get_submodule("flashinfer") if has_flashinfer() else None
++    return mod is not None and callable(getattr(mod, "gemv_bf16_fp4_gather", None))
++
++
++@functools.cache
+ def has_flashinfer_concat_mla_kv_quant_fp8() -> bool:
+     """Return whether FlashInfer exposes the MLA K/V pack + fp8 cast API."""
+     if not has_flashinfer():
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+@@ -146,10 +146,12 @@
+ 
+     maybe_share_target_embed(eagle_model, draft_inner, target_inner)
+ 
++    has_token_map = speculative_config.draft_token_map_static_rows is not None
++    # With a token map only its rows are quantized, in load_draft_token_map.
+     draft_head = share_target_lm_head(
+         eagle_model,
+         get_target_lm_head(target_model, target_language_model),
+-        speculative_config.draft_lm_head_quantization,
++        None if has_token_map else speculative_config.draft_lm_head_quantization,
+     )
+     if draft_head is not None:
+         # MTP layers route logits through layer.shared_head.head, not
+@@ -162,6 +164,10 @@
+                 if sh is not None and hasattr(sh, "head"):
+                     del sh.head
+                     sh.head = draft_head
++    if has_token_map:
++        from vllm.model_executor.layers.draft_vocab import load_draft_token_map
++
++        load_draft_token_map(eagle_model, speculative_config)
+ 
+     # MTP shares topk_indices_buffer with the target model. We update
+     # every module in the draft that holds a buffer reference so that
+--- a/vllm/v1/worker/gpu/spec_decode/gemma4/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/gemma4/config.py
+@@ -11,6 +11,8 @@
+     # Draft early exit needs draft steps that advance their positions.
+     supported_options = MTPSpeculatorConfig.supported_options - {
+         "draft_lm_head_quantization",
++        "draft_token_map_static_rows",
++        "draft_token_map_dynamic_rows",
+         "draft_early_exit",
+     }
+     # The Q-only drafter reads the target's KV and writes none of its own.
+--- a/vllm/v1/worker/gpu/spec_decode/mtp/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/mtp/config.py
+@@ -20,7 +20,9 @@
+     base_method = "mtp"
+     speculator_class = "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator"
+     supported_options = EagleSpeculatorConfig.supported_options | {
+-        "index_share_for_mtp_iteration"
++        "index_share_for_mtp_iteration",
++        "draft_token_map_static_rows",
++        "draft_token_map_dynamic_rows",
+     }
+     supports_pcp = True
+ 
+@@ -114,6 +116,13 @@
+     @classmethod
+     def apply_options(cls, spec: "SpeculativeConfig") -> None:
+         super().apply_options(spec)
++        if spec.draft_token_map_static_rows is None:
++            if spec.draft_token_map_dynamic_rows is not None:
++                raise ValueError(
++                    "draft_token_map_dynamic_rows needs draft_token_map_static_rows."
++                )
++        elif spec.draft_lm_head_quantization == "fp8":
++            raise ValueError("draft_token_map rows are NVFP4, not fp8.")
+         if spec.index_share_for_mtp_iteration is None:
+             return
+         if spec.draft_model_config is None:
+--- a/vllm/model_executor/layers/mamba/abstract.py
++++ b/vllm/model_executor/layers/mamba/abstract.py
+@@ -43,6 +43,10 @@
+     use_replayssm_trackers: bool = False
+     replayssm_buffer_len: int | None = None
+     requires_grid_checkpoint_alignment: bool = False
++    # Whether speculative decoding keeps a state per draft token in extra
++    # blocks. A layer whose draft rows live in a widened conv window of its
++    # running block sets False and reserves no draft blocks.
++    uses_speculative_state_blocks: bool = True
+ 
+     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+         """View a raw `[B, 1, 1, C]` int8 page view as the layer's states
+@@ -146,7 +150,14 @@
+         return MambaManager.layer_config(
+             spec,
+             enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
+-            num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
++            num_speculative_blocks=(
++                get_mamba_num_speculative_blocks(vllm_config)
++                if self.uses_speculative_state_blocks
++                else 0
++            ),
++            num_block_table_speculative_blocks=get_mamba_num_speculative_blocks(
++                vllm_config
++            ),
+             num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
+             prefill_checkpoint_alignment=checkpoint_alignment,
+             prefill_chunk_alignment=self.get_prefill_chunk_alignment(),
+--- a/vllm/models/qwen4_exp/amd/ple_layer.py
++++ b/vllm/models/qwen4_exp/amd/ple_layer.py
+@@ -398,6 +398,10 @@
+ 
+ 
+ class Qwen4ExpPLELayer(nn.Module, MambaBase):
++    # The spec-decode conv reads and writes only the running block: its
++    # window holds the draft rows (see PleShortConvAttentionMetadataBuilder).
++    uses_speculative_state_blocks = False
++
+     def __init__(
+         self,
+         config: Qwen4ExpTextConfig,
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2098,6 +2098,9 @@
+     class Params(SingleTypeKVCacheManager.Params):
+         enable_prefix_caching: bool = False
+         num_speculative_blocks: int = 0
++        # Draft-state columns of the block table. All Mamba groups share one
++        # row width, including groups that reserve no draft blocks.
++        num_block_table_speculative_blocks: int = 0
+         num_prefill_checkpoint_blocks: int = 0
+         prefill_checkpoint_alignment: int | None = None
+         prefill_chunk_alignment: int = 1
+@@ -2161,16 +2164,17 @@
+         # no CP scaling applies.
+         params = config.params
+         assert isinstance(params, MambaManager.Params)
++        num_table_spec_blocks = max(
++            params.num_speculative_blocks, params.num_block_table_speculative_blocks
++        )
+         if params.enable_prefix_caching:
+             # Block table rows are position-indexed over the full sequence
+             # even though only 2 + num_speculative_blocks state blocks are
+             # resident at a time (earlier states are nulled out by
+             # remove_skipped_blocks), so the row length must cover max_len
+             # rather than max_allocated_blocks_per_request.
+-            return cdiv(max_len, block_size) + params.num_speculative_blocks
+-        return cls.max_allocated_blocks_per_request(
+-            config, block_size, dcp_sharded, vllm_config
+-        )
++            return cdiv(max_len, block_size) + num_table_spec_blocks
++        return 1 + num_table_spec_blocks
+ 
+     def __init__(
+         self, kv_cache_group: KVCacheGroup, block_pool: BlockPool, **kwargs
+--- a/vllm/v1/worker/mamba_utils.py
++++ b/vllm/v1/worker/mamba_utils.py
+@@ -677,14 +677,21 @@
+     kv_cache_config: KVCacheConfig, mamba_group_ids: list[int]
+ ) -> tuple[int, int]:
+     """Return the block size and speculative block count shared by the mamba
+-    groups."""
++    groups' block tables."""
+     groups = [kv_cache_config.kv_cache_groups[i] for i in mamba_group_ids]
+     params = [cast(MambaManager.Params, g.manager_config.params) for g in groups]
+-    scheduling = {(p.num_speculative_blocks, p.enable_prefix_caching) for p in params}
++    # A group without draft states reserves none, but keeps the table width.
++    scheduling = {
++        (
++            max(p.num_speculative_blocks, p.num_block_table_speculative_blocks),
++            p.enable_prefix_caching,
++        )
++        for p in params
++    }
+     assert len({g.block_size for g in groups}) == 1 and len(scheduling) == 1, (
+         "all mamba groups must share cache scheduling parameters"
+     )
+-    return groups[0].block_size, params[0].num_speculative_blocks
++    return groups[0].block_size, next(iter(scheduling))[0]
+ 
+ 
+ def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int]]:
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -3,7 +3,7 @@
+ """Backend for GatedDeltaNet attention."""
+ 
+ import math
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass, fields, replace
+ from typing import Literal
+ 
+ import torch
+@@ -216,6 +216,98 @@
+     token_chunk_offset_ptr: torch.Tensor | None = None
+ 
+ 
++class _GDNStagingPool:
++    """FULL-graph staging buffers shared by every GDN builder of one shape.
++
++    Each builder keeps a fixed per-slot view (so captured graphs see a stable
++    address), and the first `update_block_table` of a step stages all slots in
++    one launch instead of one copy + fill per KV cache group.
++    """
++
++    CAPACITY = 128
++
++    def __init__(self, batch_size: int, num_cols: int, device: torch.device):
++        self.spec = torch.empty(
++            (self.CAPACITY, batch_size, num_cols), dtype=torch.int32, device=device
++        )
++        self.non_spec = torch.empty(
++            (self.CAPACITY, batch_size), dtype=torch.int32, device=device
++        )
++        self.builders: list = []
++        self._staged_for: tuple | None = None
++        self._staged_metadata = None
++        self._plan_key: tuple | None = None
++        self._plan: tuple | None = None
++
++    def _plan_for(self, base: torch.Tensor):
++        """(slots, groups) of pooled builders whose indices are views of `base`."""
++        key = (base.data_ptr(), tuple(id(b) for b in self.builders))
++        if key == self._plan_key:
++            return self._plan
++        row_bytes = base.stride(0) * base.element_size()
++        slots, groups = [], []
++        for builder in self.builders:
++            aligned = getattr(builder, "mamba_aligned_state_indices", None)
++            if aligned is None or aligned.dim() != 2 or aligned._base is not base:
++                continue
++            offset = aligned.data_ptr() - base.data_ptr()
++            if offset % row_bytes:
++                continue
++            slots.append(builder._staging_slot)
++            groups.append(offset // row_bytes)
++        plan = None
++        if slots:
++            contiguous = slots == list(
++                range(slots[0], slots[0] + len(slots))
++            ) and groups == list(range(groups[0], groups[0] + len(groups)))
++            if contiguous:
++                plan = (
++                    slice(slots[0], slots[0] + len(slots)),
++                    slice(groups[0], groups[0] + len(groups)),
++                    set(slots),
++                )
++            else:
++                dev = base.device
++                plan = (
++                    torch.tensor(slots, device=dev),
++                    torch.tensor(groups, device=dev),
++                    set(slots),
++                )
++        self._plan_key, self._plan = key, plan
++        return plan
++
++    def stage(
++        self, builder, metadata, spec: bool, num_rows: int, batch_size: int
++    ) -> bool:
++        """Stage all pooled builders for this step; False -> caller stages itself."""
++        aligned = getattr(builder, "mamba_aligned_state_indices", None)
++        base = None if aligned is None else aligned._base
++        if base is None or base.dim() != 3:
++            return False
++        # Hold the step's metadata itself (not its id) so a freed object's id can
++        # never alias the next step's metadata and skip staging.
++        token = (spec, num_rows, batch_size, base.data_ptr())
++        if self._staged_metadata is metadata and self._staged_for == token:
++            return self._plan is not None and builder._staging_slot in self._plan[2]
++        plan = self._plan_for(base)
++        if plan is None or builder._staging_slot not in plan[2]:
++            return False
++        dst_slots, src_groups, _ = plan
++        if spec:
++            cols = self.spec.shape[2]
++            self.spec[dst_slots, :num_rows] = base[src_groups, :num_rows, :cols]
++            self.spec[dst_slots, num_rows:batch_size] = NULL_BLOCK_ID
++        else:
++            self.non_spec[dst_slots, :num_rows] = base[src_groups, :num_rows, 0]
++            self.non_spec[dst_slots, num_rows:batch_size] = NULL_BLOCK_ID
++        self._staged_for = token
++        self._staged_metadata = metadata
++        return True
++
++
++_GDN_STAGING_POOLS: dict[tuple, _GDNStagingPool] = {}
++
++
+ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
+     kv_cache_spec: MambaSpec
+     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+@@ -305,16 +397,34 @@
+                 self.compilation_config.max_cudagraph_capture_size,
+             )
+ 
+-        self.spec_state_indices_tensor: torch.Tensor = torch.empty(
+-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
+-            dtype=torch.int32,
+-            device=device,
+-        )
+-        self.non_spec_state_indices_tensor: torch.Tensor = torch.empty(
+-            (self.decode_cudagraph_max_bs,),
+-            dtype=torch.int32,
+-            device=device,
+-        )
++        self._staging_pool: _GDNStagingPool | None = None
++        self._staging_slot = -1
++        if type(self) is GDNAttentionMetadataBuilder:
++            pool_key = (str(device), self.decode_cudagraph_max_bs, self.num_spec + 1)
++            pool = _GDN_STAGING_POOLS.get(pool_key)
++            if pool is None or len(pool.builders) == _GDNStagingPool.CAPACITY:
++                pool = _GDNStagingPool(
++                    self.decode_cudagraph_max_bs, self.num_spec + 1, device
++                )
++                _GDN_STAGING_POOLS[pool_key] = pool
++            self._staging_slot = len(pool.builders)
++            pool.builders.append(self)
++            self._staging_pool = pool
++            self.spec_state_indices_tensor: torch.Tensor = pool.spec[self._staging_slot]
++            self.non_spec_state_indices_tensor: torch.Tensor = pool.non_spec[
++                self._staging_slot
++            ]
++        else:
++            self.spec_state_indices_tensor = torch.empty(
++                (self.decode_cudagraph_max_bs, self.num_spec + 1),
++                dtype=torch.int32,
++                device=device,
++            )
++            self.non_spec_state_indices_tensor = torch.empty(
++                (self.decode_cudagraph_max_bs,),
++                dtype=torch.int32,
++                device=device,
++            )
+         self.spec_sequence_masks: torch.Tensor = torch.empty(
+             (self.decode_cudagraph_max_bs,),
+             dtype=torch.bool,
+@@ -953,6 +1063,51 @@
+             and num_decodes <= self.decode_cudagraph_max_bs
+         )
+ 
++    # Field names _replace_state_indices() copies; () means use replace().
++    _metadata_field_names: tuple[str, ...] | None = None
++
++    @classmethod
++    def _replace_state_indices(
++        cls, m: GDNAttentionMetadata, **changes
++    ) -> GDNAttentionMetadata:
++        """`dataclasses.replace(m, **changes)` without re-running `__init__`.
++
++        Same result for GDNAttentionMetadata, a plain (non-slots) dataclass
++        whose fields are all init=True and that has no __post_init__: replace()
++        just sets every field to m's value or the override. It is called once
++        per GDN KV cache group per step, where replace() costs several times
++        more than copying the field values.
++        """
++        names = cls._metadata_field_names
++        if names is None:
++            md_fields = fields(GDNAttentionMetadata)
++            plain = (
++                not hasattr(GDNAttentionMetadata, "__post_init__")
++                and "__slots__" not in GDNAttentionMetadata.__dict__
++                and all(f.init for f in md_fields)
++            )
++            names = tuple(f.name for f in md_fields) if plain else ()
++            GDNAttentionMetadataBuilder._metadata_field_names = names
++        if not names or type(m) is not GDNAttentionMetadata:
++            return replace(m, **changes)
++        src = m.__dict__
++        values = {name: src[name] for name in names}
++        values.update(changes)
++        new = object.__new__(GDNAttentionMetadata)
++        new.__dict__.update(values)
++        return new
++
++    def _staged_view(self, buf: torch.Tensor, batch_size: int) -> torch.Tensor:
++        """`buf[:batch_size]` of a persistent staging buffer, sliced once."""
++        views = self.__dict__.setdefault("_staged_views", {})
++        key = (id(buf), batch_size)
++        view = views.get(key)
++        if view is None:
++            view = buf[:batch_size]
++            # The view keeps buf alive, so its id() cannot be reused.
++            views[key] = view
++        return view
++
+     def update_block_table(
+         self,
+         metadata: GDNAttentionMetadata,
+@@ -968,13 +1123,18 @@
+             blk_table = self.mamba_aligned_state_indices
+         masks = m.spec_sequence_masks_cpu
+         spec_indices = non_spec_indices = prefill_indices = None
++        # In decode-only batches the pooled staging path replaces the gathered
++        # views unread, so they are sliced only when used.
++        lazy_spec = lazy_non_spec = False
+         if masks is None:
+-            non_spec_indices = blk_table[:, 0]
+             if m.num_prefills > 0:
++                non_spec_indices = blk_table[:, 0]
+                 prefill_indices = non_spec_indices[m.num_decodes :]
++            else:
++                lazy_non_spec = True
+         elif m.num_prefills == 0:
+             # Same as build(): padded sequences trail the spec decodes.
+-            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
++            lazy_spec = True
+         elif m.is_spec_prefix_contiguous:
+             spec_indices = blk_table[
+                 : m.num_spec_decodes, : self.num_spec + 1
+@@ -989,22 +1149,48 @@
+         ):
+             assert m.spec_state_indices_tensor is not None
+             batch_size = m.spec_state_indices_tensor.shape[0]
+-            self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
+-                spec_indices, non_blocking=True
+-            )
+-            spec_indices = self.spec_state_indices_tensor[:batch_size]
+-            spec_indices[m.num_spec_decodes :].fill_(NULL_BLOCK_ID)
++            if self._staging_pool is not None and self._staging_pool.stage(
++                self, m, True, m.num_spec_decodes, batch_size
++            ):
++                spec_indices = self._staged_view(
++                    self.spec_state_indices_tensor, batch_size
++                )
++                lazy_spec = False
++            else:
++                if lazy_spec:
++                    spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
++                    lazy_spec = False
++                self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
++                    spec_indices, non_blocking=True
++                )
++                spec_indices = self.spec_state_indices_tensor[:batch_size]
++                spec_indices[m.num_spec_decodes :].fill_(NULL_BLOCK_ID)
++        if lazy_spec:
++            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+ 
+         if self._stage_decode(m.num_prefills, m.num_decodes, m.num_spec_decodes):
+             assert m.non_spec_state_indices_tensor is not None
+             batch_size = m.non_spec_state_indices_tensor.shape[0]
+-            self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
+-                non_spec_indices, non_blocking=True
+-            )
+-            non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
+-            non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
++            if self._staging_pool is not None and self._staging_pool.stage(
++                self, m, False, m.num_decodes, batch_size
++            ):
++                non_spec_indices = self._staged_view(
++                    self.non_spec_state_indices_tensor, batch_size
++                )
++                lazy_non_spec = False
++            else:
++                if lazy_non_spec:
++                    non_spec_indices = blk_table[:, 0]
++                    lazy_non_spec = False
++                self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
++                    non_spec_indices, non_blocking=True
++                )
++                non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
++                non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
++        if lazy_non_spec:
++            non_spec_indices = blk_table[:, 0]
+ 
+-        return replace(
++        return self._replace_state_indices(
+             m,
+             spec_state_indices_tensor=spec_indices,
+             non_spec_state_indices_tensor=non_spec_indices,
+--- a/vllm/v1/worker/gpu/attn_utils.py
++++ b/vllm/v1/worker/gpu/attn_utils.py
+@@ -490,6 +490,10 @@
+     return slot_mappings_by_layer
+ 
+ 
++# Cache-miss sentinel for build_attn_metadata's Mamba metadata reuse.
++_NOT_CACHED = object()
++
++
+ def build_attn_metadata(
+     attn_groups: list[list[AttentionGroup]],
+     num_reqs: int,
+@@ -568,6 +572,39 @@
+                 num_logits_indices=fast_prefill.num_logits_indices,
+                 max_logits_per_req=fast_prefill.max_logits_per_req,
+             )
++        # When every attention group of this KV cache group meets the reuse_key
++        # conditions below and already has cached metadata, all it runs is
++        # update_block_table(), which never reads the CommonAttentionMetadata:
++        # skip building it and look the cache up once. Anything else takes the
++        # general path below.
++        if (
++            cached_metadata
++            and common_attn_metadata_extra_kwargs.get("mamba_prefill_checkpoints")
++            is None
++        ):
++            reused: list[tuple[AttentionGroup, Any, Any]] = []
++            for attn_group in groups:
++                attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
++                if not (
++                    attn_metadata_builder.supports_update_block_table
++                    and isinstance(attn_group.kv_cache_spec, MambaSpec)
++                ):
++                    break
++                source = cached_metadata.get(
++                    (attn_group.kv_cache_spec, type(attn_metadata_builder)),
++                    _NOT_CACHED,
++                )
++                if source is _NOT_CACHED:
++                    break
++                reused.append((attn_group, attn_metadata_builder, source))
++            else:
++                for attn_group, attn_metadata_builder, source in reused:
++                    metadata = attn_metadata_builder.update_block_table(
++                        source, block_table, slot_mapping
++                    )
++                    for layer_name in attn_group.layer_names:
++                        attn_metadata[layer_name] = metadata
++                continue
+         common_attn_metadata = CommonAttentionMetadata(
+             query_start_loc=query_start_loc_gpu,
+             query_start_loc_cpu=query_start_loc_cpu,
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -48,7 +48,17 @@
+     def get_extra_common_attn_kwargs(
+         self, kv_cache_group_id: int, num_reqs: int
+     ) -> dict[str, Any]:
+-        kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
++        # Every KV cache group of a step asks for the same view of this
++        # per-step object; slice it once.
++        cached = self.__dict__.get("_is_prefilling_view")
++        if (
++            cached is None
++            or cached[0] is not self.is_prefilling
++            or cached[1] != num_reqs
++        ):
++            cached = (self.is_prefilling, num_reqs, self.is_prefilling[:num_reqs])
++            self.__dict__["_is_prefilling_view"] = cached
++        kwargs: dict[str, Any] = {"is_prefilling": cached[2]}
+         if (
+             self.mamba_prefill_checkpoints is not None
+             and (ckpts := self.mamba_prefill_checkpoints.get(kv_cache_group_id))
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -651,6 +651,9 @@
+ 
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+     supports_draft_decode_metadata_update = HAS_TRITON
++    # Last (inputs, result) of build()'s decode/prefill split, shared by every
++    # indexer cache group of a step.
++    _split_memo: ClassVar[tuple | None] = None
+ 
+     @property
+     def _build_k_work(self) -> bool:
+@@ -718,24 +721,61 @@
+         num_tokens = common_attn_metadata.num_actual_tokens
+         decode_threshold = self.reorder_batch_threshold
+         assert decode_threshold is not None
+-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+-            split_decodes_and_prefills(
+-                common_attn_metadata,
+-                decode_threshold=decode_threshold,
+-                require_uniform=True,
++        # The split and decode_query_len below read only these values
++        # (require_uniform=True never reads is_prefilling), and every indexer
++        # cache group of a step repeats them on the same inputs. Reuse the last
++        # result when all of them, including every query_start_loc_cpu entry,
++        # match.
++        qsl_cpu = common_attn_metadata.query_start_loc_cpu
++        memo_key = None
++        if qsl_cpu.device.type == "cpu" and qsl_cpu.dim() == 1:
++            memo_key = (
++                common_attn_metadata.num_reqs,
++                num_tokens,
++                common_attn_metadata.max_query_len,
++                decode_threshold,
++                qsl_cpu.dtype,
++                tuple(qsl_cpu.tolist()),
+             )
+-        )
++        memo = QSAIndexerMetadataBuilder._split_memo
++        if memo_key is not None and memo is not None and memo[0] == memo_key:
++            (
++                num_decodes,
++                num_prefills,
++                num_decode_tokens,
++                num_prefill_tokens,
++                decode_query_len,
++            ) = memo[1]
++        else:
++            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
++                split_decodes_and_prefills(
++                    common_attn_metadata,
++                    decode_threshold=decode_threshold,
++                    require_uniform=True,
++                )
++            )
++            decode_query_len = 0
++            if num_decodes > 0:
++                query_lens_cpu = torch.diff(
++                    common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
++                )
++                nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
++                if nonzero_query_lens.numel() > 0:
++                    decode_query_len = int(nonzero_query_lens[0].item())
++                    assert torch.all(nonzero_query_lens == decode_query_len)
++            if memo_key is not None:
++                QSAIndexerMetadataBuilder._split_memo = (
++                    memo_key,
++                    (
++                        num_decodes,
++                        num_prefills,
++                        num_decode_tokens,
++                        num_prefill_tokens,
++                        decode_query_len,
++                    ),
++                )
+         assert num_decodes + num_prefills == common_attn_metadata.num_reqs
+         assert num_decode_tokens + num_prefill_tokens == num_tokens
+-        decode_query_len = 0
+-        if num_decodes > 0:
+-            query_lens_cpu = torch.diff(
+-                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+-            )
+-            nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
+-            if nonzero_query_lens.numel() > 0:
+-                decode_query_len = int(nonzero_query_lens[0].item())
+-                assert torch.all(nonzero_query_lens == decode_query_len)
+         build_k_work = self._build_k_work
+         k_work_metadata = self.k_work_metadata_buffer
+         request_capacity = None

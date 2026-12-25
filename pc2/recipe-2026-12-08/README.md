@@ -1,6 +1,6 @@
 # Production recipe, 2026-12-08
 
-Serving config on the 4×RTX 5090 rig from 2026-12-08 05:26 EST until the next day's nightly upgrade. It is still the latest patch set we publish in full, and `build_patches.sh` rebuilds it. For what production runs now, see [`../prod-2026-12-24/`](../prod-2026-12-24/). It is the 12-04 recipe ([`../recipe-2026-12-04/`](../recipe-2026-12-04/)) plus the 12-07 decode kernels and the 12-08 PCIe collectives. The launch script is `serve.sh` in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm).
+Serving config on the 4×RTX 5090 rig from 2026-12-08 05:26 EST until the next day's nightly upgrade. `build_patches-2026-12-08.sh` in the serving repo rebuilds it. The newer published set is [`../recipe-2026-12-23/`](../recipe-2026-12-23/). For what production runs now, see [`../prod-2026-12-24/`](../prod-2026-12-24/). It is the 12-04 recipe ([`../recipe-2026-12-04/`](../recipe-2026-12-04/)) plus the 12-07 decode kernels and the 12-08 PCIe collectives. The launch script is `serve.sh` in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm).
 
 | | 12-04 | 12-07 | 12-08 |
 |---|---|---|---|

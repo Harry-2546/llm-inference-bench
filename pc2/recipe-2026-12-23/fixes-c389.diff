@@ -1,0 +1,184 @@
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -869,12 +869,12 @@
+ 
+     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
+         """Request counts of the FULL graphs of one-token draft decodes (see
+-        `SpeculatorConfig.one_token_draft_decodes`): the request-count grid up
+-        to `max_num_seqs`. The target's decode cap can be far lower: off SM100
+-        its default is 512 / (1 + K) requests, 64 at K=7. Above it the K - 1
+-        draft steps would run eagerly and pay their host launch time on every
+-        step, while their graphs are small. Empty without such steps or decode
+-        graphs."""
++        `SpeculatorConfig.one_token_draft_decodes`): the target's configured
++        decode request sizes up to `max_num_seqs`. The target's decode cap can
++        be far lower: off SM100 its default is 512 / (1 + K) requests, 64 at
++        K=7. Above it the K - 1 draft steps would run eagerly and pay their
++        host launch time on every step, while their graphs are small. Empty
++        without such steps or decode graphs."""
+         speculative_config = self.speculative_config
+         sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
+         if (
+@@ -885,8 +885,11 @@
+         ):
+             return []
+         max_requests = self.scheduler_config.max_num_seqs
++        # Follow the resolved target decode request sizes instead of the
++        # coarser platform grid, so an explicitly captured request count
++        # (e.g. 7 with max_num_seqs=8) also gets a draft decode graph.
+         return validate_cudagraph_capture_grid(
+-            current_platform.get_decode_cudagraph_capture_grid(max_requests),
++            [size for size in sizes if size <= max_requests],
+             max_requests,
+         )
+ 
+@@ -1545,6 +1548,11 @@
+             return
+         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+             return
++        # local patch (cf. vllm#42405): SimpleCPUOffloadConnector only copies by
++        # virtual address (cuMemcpyBatchAsync on data_ptr of never-freed KV
++        # tensors) and pins host memory only, so VMM remaps do not affect it.
++        if self.kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector":
++            return
+ 
+         raise ValueError(
+             f"KV connector {self.kv_transfer_config.kv_connector} is "
+--- a/vllm/v1/simple_kv_offload/worker.py
++++ b/vllm/v1/simple_kv_offload/worker.py
+@@ -86,6 +86,7 @@
+         # Compute-done event recorded before each store; reused across steps
+         # (get_finished runs once per step, copy queue is FIFO).
+         self._store_compute_done: torch.Event | None = None
++        self._load_compute_done: torch.Event | None = None
+ 
+         # Pending event index sets, populated in bind_connector_metadata
+         self._pending_load_event_indices: set[int] = set()
+@@ -265,6 +266,17 @@
+         self._load_event_to_reqs = metadata.load_event_to_reqs
+         if metadata.load_event >= 0:
+             self._pending_load_event_indices.add(metadata.load_event)
++        if metadata.load_cpu_blocks:
++            # Mark everything already queued on the compute stream, before this
++            # step's forward is launched. The load destination blocks may have
++            # been freed by a request whose last step is still queued (e.g. its
++            # MTP draft forward runs after the sampled-token copy that lets the
++            # scheduler free the blocks), so the load must not start before that
++            # work completes. Recording here, not at launch time, keeps the load
++            # overlapped with this step's own forward.
++            if self._load_compute_done is None:
++                self._load_compute_done = torch.Event()
++            self._load_compute_done.record(torch.cuda.current_stream())
+         if metadata.store_event >= 0:
+             self._pending_store_event_indices.add(metadata.store_event)
+ 
+@@ -286,6 +298,7 @@
+                 is_store=False,
+                 event_idx=metadata.load_event,
+                 events_list=self._load_events,
++                wait_event=self._load_compute_done,
+             )
+ 
+     def wait_for_save(self) -> None:
+--- a/vllm/model_executor/layers/quantization/utils/b12x_moe.py
++++ b/vllm/model_executor/layers/quantization/utils/b12x_moe.py
+@@ -30,7 +30,8 @@
+     if w2_scale.size(2) * 16 != half_size:
+         raise ValueError("w2 scale shape does not match gated w13")
+ 
+-    half_pad_size = round_up(half_size, 64) - half_size
++    import os
++    half_pad_size = round_up(half_size, int(os.environ.get("NOPAD_ALIGN", "64"))) - half_size
+     if half_pad_size == 0:
+         return w13, w13_scale, w2, w2_scale
+ 
+@@ -97,8 +98,9 @@
+ 
+     w13_scale = swizzle_blockscale(w13_scale)
+     pad_size = w13_scale.size(1) - w13.size(1)
+-    if pad_size > 0:
+-        if is_act_and_mul:
++    import os
++    if pad_size > 0 and not (is_act_and_mul and os.environ.get("NOPAD_ALIGN")):
++        if is_act_and_mul and os.environ.get("NOPAD_ALIGN") is None:
+             raise RuntimeError("gated NVFP4 MoE padding must precede scale swizzling")
+         w13 = F.pad(w13, (0, 0, 0, pad_size))
+         w2 = F.pad(w2, (0, pad_size // 2, 0, 0))
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py
+@@ -498,18 +498,27 @@
+     (128, 4, 4, 8, False): 255,
+     (128, 4, 8, 4, False): 255,
+ }
++if __import__("os").environ.get("B12X_K32_TILES"):
++    # NOPAD experiment: unmeasured K=32 tiles use the architectural cap.
++    for _m in (1, 2, 3, 4):
++        for _m8 in (True, False):
++            _W4A16_REGS_SM121.setdefault((256, _m, 32, 2, _m8), 255)
++            _W4A16_REGS_SM121.setdefault((128, _m, 16, 2, _m8), 255)
+ # Unmeasured specializations fall back to the packed table (a conservative
+ # upper bound).
++import os as _os
++# NOPAD experiment: K=32 tiles (last resort) so K%64 != 0 shards (e.g. I=160) fit.
++_K32_TILES = ((32, 512, 256), (32, 256, 128)) if _os.environ.get("B12X_K32_TILES") else ()
+ _SMALL_BATCH_TILE_CONFIGS = (
+     (128, 128, 256),
+     (64, 128, 128),
+     (128, 64, 128),
+-)
++) + _K32_TILES
+ _LARGE_BATCH_TILE_CONFIGS = (
+     (64, 256, 256),
+     (64, 128, 128),
+     (128, 64, 128),
+-)
++) + _K32_TILES
+ 
+ 
+ def _covering_count(total: int, quantum: int) -> int:
+@@ -871,7 +880,8 @@
+     if (
+         int(tile_n) < 64
+         or int(cta_threads) < 128
+-        or (int(tile_k) < 64 and not wide_n_fc2_tile)
++        or (int(tile_k) < 64 and not wide_n_fc2_tile
++            and not (_K32_TILES and int(tile_k) == 32))
+     ):
+         return False
+     smem_bytes = _shared_memory_footprint(
+@@ -1763,8 +1773,12 @@
+     @cute.jit
+     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
+         row = i // Int32(self.a_gl_rd_delta_o)
++        # The XOR swizzle must stay inside one A row (a_gl_rd_delta_o int4s).
++        # tile_k=32 has only 4 int4 per row: a row & 7 mask maps row 8j+7 onto
++        # row 8j+8 and row 16j+15 into the next pipeline stage.
++        swizzle_mask = min(7, self.a_gl_rd_delta_o - 1)
+         return Int32(self.a_gl_rd_delta_o) * row + (
+-            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(7))
++            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(swizzle_mask))
+         )
+ 
+     @cute.jit
+--- a/vllm/distributed/device_communicators/all_reduce_utils.py
++++ b/vllm/distributed/device_communicators/all_reduce_utils.py
+@@ -87,7 +87,7 @@
+ # Tuned on full-P2P PCIe RTX PRO 4500/6000 hosts.
+ FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES: dict[tuple[int, int], int] = {
+     (120, 2): 8 * MiB,
+-    (120, 4): 16 * KiB,
++    (120, 4): 10 * MiB,  # n90: keep the 2048-token decode/prefill all-reduce (D17), upstream #73668 caps at 16 KiB
+     (120, 8): 1 * MiB,
+ }
+ 
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -281,7 +281,7 @@
+ _BA_PROJ_OVERLAP_MAX_TOKENS = 256
+ # FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
+ # Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
+-_FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
++_FI_GDN_PREFILL_CP_MIN_TOKENS = int(os.environ.get("D9_GDN_CP_MIN_TOKENS", "8192"))
+ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+ # AITER's fused_gdn_decode_qkvz rejects FP16 state.
+ AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)

@@ -2,7 +2,7 @@
 
 The serving config on the 4×RTX 5090 rig since 2026-12-24 17:17 UTC, the measurements behind it, and how it got there from the 12-08 recipe. Names like `n83` or `n101e` are our build labels. Times are UTC.
 
-**What is and is not published.** The patch set for this config is not published yet. The latest set you can rebuild byte for byte is still [`../recipe-2026-12-08/`](../recipe-2026-12-08/) (24 files on nightly `1b7ddf0ef7`), and `serve.sh` in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) builds that one. Production today runs nightly `c389fd6fa` (vLLM 0.36.0rc1.dev666, FlashInfer 0.7.7) with 73 patched or added files, 78 bind mounts in total. This page gives the numbers and what changed, so they can be checked against the method, but not yet the code.
+**What is and is not published.** The published patch set is [`../recipe-2026-12-23/`](../recipe-2026-12-23/): the 12-23 build `prodn101e`, which `build_patches.sh` and `serve.sh` in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) build and launch. The five changes of 12-24 (`n103` to `n105`) are not in it yet. Production today runs nightly `c389fd6fa` (vLLM 0.36.0rc1.dev666, FlashInfer 0.7.7) with 73 patched or added files, 78 bind mounts in total. So the 12-23 rows below can be rebuilt and checked, and the 12-24 rows so far only against the method.
 
 ## Same probe as 11-21: fastprobe
 
@@ -49,7 +49,7 @@ mini2 is quick.py plus 24 picked agent-shaped calls (12 B1-warm, 12 A1-warm, sin
 | 12-24 | `n104` | 4.392–4.403 (6 rounds) |
 | 12-24 | `n105` (current) | 4.405 / 4.386 / 4.389 |
 
-The 12-04 config to `n105`: **6.06 → 4.39 ms, −27%** on the same 24 calls. To `n101d`: 4.47 ms, −26%. To `n83`: 4.59 ms, −24%. The 12-23 and 12-24 rows are in [`mini2.txt`](mini2.txt). mini2 does not separate `n104` from `n105` (0.25% at one request): round-to-round spread on one build is about as large.
+The 12-04 config to `n105`: **6.05 → 4.39 ms, −27%** on the same 24 calls. To `n101d`: 4.47 ms, −26%. To `n83`: 4.59 ms, −24%. The 12-23 and 12-24 rows are in [`mini2.txt`](mini2.txt). mini2 does not separate `n104` from `n105` (0.25% at one request): round-to-round spread on one build is about as large.
 
 Don't mix this column with the c8step numbers below. c8step at N=1 measures a short-context request, mini2 a mix of long agent contexts, and on the same build mini2 reads about 2.5% higher (12-21: c8step 4.53, mini2 4.64 for `n60b`).
 

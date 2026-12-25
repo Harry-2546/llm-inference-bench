@@ -26,9 +26,10 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/bt/cfg*.json` | Basalt C++ engine configs (2-GPU partitions) |
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
-| `pc2/prod-2026-12-24/` | **Current production (12-24)**: same-probe speed against 11-21 (fastprobe), replay step time against 12-04, step time at 1–8 requests, where a single-stream step goes, quality gates, and every production change from 12-08 to 12-24 with its measured effect. Numbers and probes only, the patch set is not published yet |
+| `pc2/prod-2026-12-24/` | **Current production (12-24)**: same-probe speed against 11-21 (fastprobe), replay step time against 12-04, step time at 1–8 requests, where a single-stream step goes, quality gates, and every production change from 12-08 to 12-24 with its measured effect |
+| `pc2/recipe-2026-12-23/` | **Latest published patch set**: the 12-23 production build (`prodn101e`) on nightly `c389fd6fa`, as five diffs against the image plus our modules, the D17/D60 CUDA included, with a per-file table and SHA256SUMS. `build_patches.sh` and `serve.sh` in the serving repo build and launch it. The 12-24 changes are not in it yet |
 | `pc2/bench-2026-12-04/` | **Decode bottleneck work (12-03/04)**: step-time breakdown, about 30 configs and upstream PRs tested against an agent-workload replay, MTP K=3 vs K=4 (paired), why short benchmarks mislead on acceptance and the 24-call mini2, raw results |
-| `pc2/recipe-2026-12-08/` | **Latest published patch set** (production 12-08 to 12-09): the 12-04 recipe + FP8 hyper-connection weights and small-linear bf16 GEMV for decode (12-07) + small TP all-gathers and the n-gram embedding all-reduce over FlashInfer PCIe IPC (12-08). Decode step 6.05 → 5.56 ms, diffs and alternated-restart results |
+| `pc2/recipe-2026-12-08/` | 12-08 patch set (production 12-08 to 12-09): the 12-04 recipe + FP8 hyper-connection weights and small-linear bf16 GEMV for decode (12-07) + small TP all-gathers and the n-gram embedding all-reduce over FlashInfer PCIe IPC (12-08). Decode step 6.05 → 5.56 ms, diffs and alternated-restart results |
 | `pc2/recipe-2026-12-04/` | 12-04 production recipe: nightly `1b7ddf0ef7` + ported patches + SM120 HC small-M dispatch, MTP K=3, launch scripts and diffs |
 | `pc2/bench-2026-11-28/` | Speed tests of the 11-28 production config (quick/normal scripts), why the older pages' numbers differ |
 | `pc2/nopad-2026-11-28/` | Patch removing the b12x W4A16 MoE padding (160 → 192 per rank): diff, A/B, and the prefill bug in the first version with its fix ([flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147)). With the fix and an FC1 N tail ([flashinfer#10148](https://github.com/flashinfer-ai/flashinfer/pull/10148)): +5.1% single, +8.1% 8-way, 4 GB freed per card |
@@ -38,7 +39,7 @@ These are the tools behind every performance number I publish. The point of this
 
 ## Upstream work from this setup
 
-Bugs and slowdowns we hit while serving this model, sent upstream. Status as of 2026-12-24:
+Bugs and slowdowns we hit while serving this model, sent upstream. Status as of 2026-12-24: 8 vLLM PRs of ours (6 open, plus #70709, the first version of #74668, and #75337, closed after the cause turned out to be a hardware fault on one card), 2 FlashInfer PRs, and one co-authored vLLM PR that was merged.
 
 - [vllm#70698](https://github.com/vllm-project/vllm/pull/70698): allow `expandable_segments` with `SimpleCPUOffloadConnector`. Our fix for a prefill OOM caused by allocator fragmentation, in service since 11-21 (open)
 - [vllm#70703](https://github.com/vllm-project/vllm/pull/70703): keep FlashInfer's context-parallel prefill route for GDN when it would be picked. On current main: 3.6% lower time to finish two concurrent cold prefills that share one step. The earlier −3.3% cold 60K TTFT was on an older nightly, where 4096-token steps still reached that route (open)
@@ -46,22 +47,25 @@ Bugs and slowdowns we hit while serving this model, sent upstream. Status as of 
 - [vllm#70616](https://github.com/vllm-project/vllm/pull/70616): fall back per layer when a forced `--linear-backend` cannot run an NVFP4 shape (open)
 - [vllm#70613](https://github.com/vllm-project/vllm/pull/70613): name the layer in the NVFP4 in-features alignment error, issue [#70607](https://github.com/vllm-project/vllm/issues/70607) (open)
 - [vllm#70617](https://github.com/vllm-project/vllm/pull/70617): warn when a top-level `hf_overrides` key only exists in `text_config` (open)
-- [vllm#72364](https://github.com/vllm-project/vllm/pull/72364): DFlash/DSpark speculative decoding for Qwen4Exp, which feeds the drafter the hyper-connection mean it was trained on. Co-authored, merged 12-18
+- [vllm#75337](https://github.com/vllm-project/vllm/pull/75337): closed after the cause turned out to be a hardware fault on one card
+- [vllm#72364](https://github.com/vllm-project/vllm/pull/72364): DFlash/DSpark speculative decoding for Qwen4Exp, which feeds the DFlash drafter the hyper-connection mean it was trained on. Co-authored, merged 12-18
 - [flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147): keep the b12x W4A16 activation swizzle inside one row for tile_k = 32 (found with the no-padding patch, open)
 - [flashinfer#10148](https://github.com/flashinfer-ai/flashinfer/pull/10148): run the W4A16 NVFP4 MoE unpadded when the per-rank intermediate size is 32 mod 64 (160 here instead of 192). Decode +5.1% single, +8.1% 8-way, 4 GB more free memory per card (open)
 
 ## Headline results (all reproducible with these scripts)
 
-**Current (2026-12-24, production `prodn105` on nightly `c389fd6fa`, MTP K=3, results in [`pc2/prod-2026-12-24/`](pc2/prod-2026-12-24/), patch set not published yet):**
+**Current published build (2026-12-23, `prodn101e` on nightly `c389fd6fa`, MTP K=3, patch set in [`pc2/recipe-2026-12-23/`](pc2/recipe-2026-12-23/), results in [`pc2/prod-2026-12-24/`](pc2/prod-2026-12-24/)). The last row is the 12-24 production build, whose five changes are not in the published set yet:**
 
 | Metric | Value |
 |---|---|
-| fastprobe single / 8-way (same unmodified script as 11-21, 3 runs each) | 12-22 `prodn83`: 584.5 / 2,156 tok/s. 12-23 `prodn101e`: 590.2 / 2,254. 12-24 `prodn105`: 610.9 / 2,278. (11-21: 379.3 / 1,375) |
-| fastprobe cold 60K TTFT | 3.78–3.82 s (11-21: 4.65 s) |
-| Decode step, mini2 replay (24 agent-shaped calls, single stream) | 12-24 `n105`: 4.386–4.405 ms. The 12-04 config on 12-07: 6.049–6.065 ms. −27% on the same calls |
-| Decode step at 1 / 6 / 8 concurrent requests (c8step, 3 rounds) | 4.28–4.30 / 7.97–8.02 / 9.05–9.09 ms (12-23 `n101e`: 4.37 / 8.06 / 9.15) |
-| quick.py single / 8-way peak (test container, same config) | 921–922 / 4,185–4,256 tok/s |
-| Quality | GSM8K 97.2, BFCL 94.5 / 98.0, IFEval prompt-strict 84.47, needle 9/9 at 32K / 128K / 460K |
+| fastprobe single / 8-way (same unmodified script as 11-21, 3 runs each) | **590.2 / 2,254 tok/s** (runs 588.0 / 582.1 / 600.4 and 2,252 / 2,237 / 2,274). 12-22 `prodn83`: 584.5 / 2,156. (11-21: 379.3 / 1,375) |
+| fastprobe cold 60K TTFT | 3.78–3.80 s (11-21: 4.65 s) |
+| Decode step, mini2 replay (24 agent-shaped calls, single stream) | 4.463–4.488 ms. The 12-04 config on 12-07: 6.049–6.065 ms. 6.05 → 4.47 ms, −26% on the same calls |
+| Decode step at 1 / 6 / 8 concurrent requests (c8step, 3 rounds) | 4.37 / 8.06 / 9.15 ms |
+| quick.py single / 8-way peak (test container, same config) | 902.8–904.0 / 4,123–4,286 tok/s |
+| Quality | GSM8K 96.8, BFCL 94.0 / 96.0, IFEval prompt-strict 85.77, needle 9/9 at 32K / 128K / 460K |
+| Reproduced from this repo (12-24 23:32–23:57 UTC: `build_patches.sh` and `serve.sh` as published, fresh compile and tuning caches, same machine after one card was replaced) | fastprobe 591.1 / 2,267 tok/s (single 596.5 / 591.8 / 584.9), cold 60K TTFT 3.80 s, mini2 4.471 ms, c8step 4.376 / 9.09–9.14 ms at 1 / 8 requests, GSM8K 96.8, BFCL 94.5 / 97.0, IFEval prompt-strict 86.14, needle 9/9, no errors in the log |
+| 12-24 production `prodn105`, not in the published set yet | fastprobe 610.9 / 2,278 tok/s, mini2 4.386–4.405 ms (6.05 → 4.39, −27%), c8step 4.28–4.30 / 7.97–8.02 / 9.05–9.09 ms, quick.py 921–922 / 4,185–4,256 tok/s, GSM8K 97.2, BFCL 94.5 / 98.0, IFEval 84.47, needle 9/9. Re-measured after replacing one card (12-24 21:51–21:53 UTC): 605.2 / 2,265 tok/s, the same speed within noise |
 
 **2026-12-08 (the 12-04 recipe + decode kernels + PCIe IPC collectives, MTP K=3, recipe and results in [`pc2/recipe-2026-12-08/`](pc2/recipe-2026-12-08/)):**
 
@@ -104,9 +108,9 @@ Measured with the first no-padding patch, which had a prefill correctness bug fi
 | GSM8K 250 / GPQA 198 | 96.8% / 92.42% |
 | CPU KV tier (56 GB) hit | 52,800-token prefix: TTFT 4.3 s → 0.45–1.9 s |
 
-**2026-11-06 (first upstream-nightly launch `h01` vs the r10 community image, full agent-traffic replay):**
+**2026-11-06 (first upstream-nightly launch `h01` vs the r10 community image, full agent-workload replay):**
 
-The replay was designed from 5,130 real requests of our agent (11-01 to 11-05): prompt sizes (20K–500K tokens, median about 157K), per-turn growth, tool gaps and session structure as measured. The text is synthetic and every engine got byte-identical prompts. In the same logs one request was in flight 85.5% of the time, two 6.8%, three 3.6%, four or more 4.0%. Six phases, from a growing main session to three overlapping 330K–410K-token sessions.
+The replay is a trace built from the statistics of 5,130 real agent requests (11-01 to 11-05): prompt lengths (20K–500K tokens, median about 157K), per-turn growth, tool gaps and concurrency. Its prompts are not copied from those requests, and every engine got byte-identical prompts. In the same logs one request was in flight 85.5% of the time, two 6.8%, three 3.6%, four or more 4.0%. Six phases, from a growing main session to three overlapping 330K–410K-token sessions.
 
 | Metric | r10 (vLLM nightly `eed1f3d0` + the community patches, TP4 + EP) | h01 (vLLM nightly `a2bcb56`, b12x, pure TP4, FlashInfer PCIe IPC all-reduce, 32 GB CPU KV tier, MTP 3 probabilistic) |
 |---|---|---|
@@ -119,7 +123,7 @@ The baseline here is the community image, not stock vLLM. On the same day, stock
 
 | Metric | Value |
 |---|---|
-| Step rate | 112.3 idle → 116.1 with VRAM +4000 offset (recipe's published baseline 106) |
+| Step rate | 112.3 idle → 116.1 with a +2000 MHz memory clock offset (recipe's published baseline 106) |
 | Decode, single stream (temp 0 + thinking) | 292 code / 256 prose / 265 zh tok/s |
 | Aggregate, 8-way | ~1,200 tok/s |
 | Prefill | ~12.5 K tok/s |

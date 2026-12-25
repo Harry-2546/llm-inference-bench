@@ -1,0 +1,1083 @@
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -11,6 +11,7 @@
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.config.quantization import PhaseSpec, QuantSpec
+ from vllm.logger import init_logger
+ from vllm.model_executor.kernels.linear.base import (
+     LinearKernel,
+@@ -272,6 +273,11 @@
+ from vllm.model_executor.kernels.linear.nvfp4.pytorch import (
+     TorchNvFp4LinearKernel,
+ )
++from vllm.model_executor.kernels.linear.phase_split import (
++    DualActivationKernel,
++    has_phase_split_layers,
++    maybe_phase_split,
++)
+ from vllm.model_executor.kernels.linear.requantization_source import (
+     FakeFp8LinearKernel,
+     FakeInt8LinearKernel,
+@@ -982,7 +988,13 @@
+     )
+     if kernel_cls is not None:
+         logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
+-        return kernel_cls(config)
++        return maybe_phase_split(
++            kernel_cls(config),
++            # Batched (BMM) layers keep their own activations.
++            None if bmm_batch_size is not None else _user_linear_phase("mxfp8"),
++            weight="mxfp8",
++            candidates=_POSSIBLE_MXFP8_KERNELS.get(platform, ()),
++        )
+ 
+     raise ValueError(
+         "Failed to find a kernel that can implement the "
+@@ -990,6 +1002,20 @@
+     )
+ 
+ 
++def _user_linear_spec() -> QuantSpec | None:
++    """User's quantization_config.linear, or None."""
++    from vllm.config import get_current_vllm_config_or_none
++    from vllm.config.quantization import QuantizationConfigArgs
++
++    config = get_current_vllm_config_or_none()
++    if config is None or config.model_config is None:
++        return None
++    args = config.model_config.quantization_config
++    if not isinstance(args, QuantizationConfigArgs):
++        return None
++    return args.linear
++
++
+ def _user_linear_activation_override() -> QuantKey | None:
+     """User's linear activation override from quantization_config, or None."""
+     from vllm.config import get_current_vllm_config_or_none
+@@ -1006,6 +1032,17 @@
+     return user_activation_override("linear", get_current_vllm_config_or_none())[1]
+ 
+ 
++def _user_linear_phase(weight_format: str | None = None) -> PhaseSpec | None:
++    """User's quantization_config.linear.phase, or None. With
++    `weight_format`, only a phase that applies to such linears: one that
++    uses that activation format or only unquantized activations."""
++    spec = _user_linear_spec()
++    phase = None if spec is None else spec.phase
++    if phase is None or weight_format is None:
++        return phase
++    return phase if phase.quantized_format in (None, weight_format) else None
++
++
+ def _resolve_linear_activation_key(
+     model_activation_key: QuantKey | None,
+ ) -> QuantKey | None:
+@@ -1163,15 +1200,19 @@
+ def init_nvfp4_linear_kernel(
+     activation_quant_key: QuantKey | None = kNvfp4Dynamic,
+     act_dtype: torch.dtype | None = None,
++    *,
++    allow_phase_split: bool = True,
+ ) -> NvFp4LinearKernel:
+     """Select and instantiate the best NVFP4 linear kernel for the
+-    current platform.
++    current platform, set up for `quantization_config.linear.phase` when
++    `allow_phase_split`.
+ 
+     Args:
+         activation_quant_key: `kNvfp4Dynamic` for W4A4, `None` for
+             weight-only (W4A16).
+         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
+             kernels are skipped for FP16 models. None if unknown.
++        allow_phase_split: Apply `quantization_config.linear.phase`.
+ 
+     Returns:
+         The kernel, or a placeholder for requantization sources, which have
+@@ -1191,6 +1232,24 @@
+             "is not supported on weight-only NVFP4 layers"
+         )
+ 
++    kernel = _select_nvfp4_linear_kernel(use_a16, act_dtype, activation_quant_key)
++    if not allow_phase_split:
++        return kernel
++    return maybe_phase_split(
++        kernel,
++        _user_linear_phase("nvfp4"),
++        weight="nvfp4_w4a16" if use_a16 else "nvfp4_w4a4",
++        candidates=_POSSIBLE_NVFP4_KERNELS.get(current_platform._enum, ())
++        if use_a16
++        else (),
++    )
++
++
++def _select_nvfp4_linear_kernel(
++    use_a16: bool,
++    act_dtype: torch.dtype | None,
++    activation_quant_key: QuantKey | None,
++) -> NvFp4LinearKernel:
+     config = NvFp4LinearLayerConfig(
+         act_dtype=act_dtype, activation_quant_key=activation_quant_key
+     )
+@@ -1304,6 +1363,44 @@
+     )
+ 
+ 
++def check_linear_phase_served(model: torch.nn.Module) -> None:
++    """Warn if `quantization_config.linear.phase` is set but no loaded layer
++    serves it (e.g. in an unquantized model). It is not an error: a pipeline
++    stage, an encoder-only instance, or a target whose NVFP4 layers are all in
++    its MTP head can legitimately have none. NVFP4 and MXFP8 linears it applies
++    to that cannot serve it already raised at kernel selection; linears in other
++    formats keep their own activations."""
++    phase = _user_linear_phase()
++    if phase is None:
++        return
++    from vllm.model_executor.layers.linear import LinearBase
++
++    # The model may be a drafter whose layers are all unquantized, so any
++    # served layer in the process counts.
++    if not has_phase_split_layers():
++        logger.warning_once(
++            "quantization_config.linear.phase (%s) is set, but no linear layer "
++            "serves it. Only NVFP4 W4A16 and MXFP8 linears on the b12x linear "
++            "backend serve it.",
++            # warning_once caches its arguments, which must be hashable.
++            str(phase),
++        )
++        return
++    # Checkpoint lm_heads in a served format follow the phase too.
++    linears = [
++        m
++        for m in model.modules()
++        if isinstance(m, LinearBase) or hasattr(m, "phase_split_kernel")
++    ]
++    served = sum(hasattr(m, "phase_split_kernel") for m in linears)
++    logger.info_once(
++        "quantization_config.linear.phase serves %d of %d linear layers; the "
++        "others keep their own activations.",
++        served,
++        len(linears),
++    )
++
++
+ def register_linear_kernel(
+     kernel_class: type,
+     platform: PlatformEnum,
+@@ -1364,6 +1461,8 @@
+     "init_fp8_linear_kernel",
+     "init_int8_linear_kernel",
+     "init_nvfp4_linear_kernel",
++    "DualActivationKernel",
++    "check_linear_phase_served",
+     "choose_mp_linear_kernel",
+     "register_linear_kernel",
+     "init_wfp8_a16_linear_kernel",
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -5,14 +5,29 @@
+ 
+ import torch
+ 
++import d7opt as _d7
++
++from vllm.model_executor.kernels.linear.phase_split import (
++    ActivationMode,
++    DualActivationKernel,
++)
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     MXFP8_BLOCK_SIZE,
+     MXFP8_SCALE_DTYPE,
+     MXFP8_VALUE_DTYPE,
+ )
++from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+-from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
++from vllm.utils.b12x import (
++    B12xWarmupUnit,
++    b12x_activation_mode,
++    plan_b12x_linear,
++    reuse_packed_weight_storage,
++)
++from vllm.utils.b12x import (
++    get_b12x_blockscaled as _import_b12x_blockscaled,
++)
+ from vllm.utils.b12x import (
+     get_b12x_mxfp8_linear as _import_b12x_mxfp8,
+ )
+@@ -42,8 +57,15 @@
+     return output.view(*output_shape)
+ 
+ 
+-class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
+-    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
++class B12xMxfp8LinearKernel(Mxfp8LinearKernel, DualActivationKernel):
++    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path.
++
++    b12x picks BF16 or MXFP8 activations per call by row count. With a phase,
++    each phase's calls use its activations instead."""
++
++    @classmethod
++    def activation_modes(cls) -> frozenset[ActivationMode]:
++        return frozenset((None, kMxfp8Dynamic))
+ 
+     backend = "b12x"
+ 
+@@ -91,6 +113,8 @@
+             f"b12x MXFP8 weight_scale must be 2D, got {weight_scale.ndim}D"
+         )
+ 
++        if _d7.SMALLLIN and out_features * in_features <= _d7.SMALLLIN_MAXW:
++            layer._d7_bf16w = _d7.mxfp8_dequant_bf16(weight, weight_scale, in_features)
+         mxfp8 = _import_b12x_mxfp8()
+         assert mxfp8 is not None
+         scale_k = in_features // MXFP8_BLOCK_SIZE
+@@ -102,9 +126,41 @@
+             getattr(layer, "b12x_mxfp8_packed_weight", None),
+             packed_weight,
+         )
++        if (
++            _d7.D26
++            and (out_features, in_features) in _d7.D26_SHAPES
++            and in_features % 64 == 0
++            and not hasattr(layer, "_d7_bf16w")
++        ):
++            # D26: plain E8M0 scales for the small-M GEMV; the weight is weight.values.
++            # Refill in place on reload so captured CUDA graphs keep a valid address.
++            _s = weight_scale[:out_features, :scale_k].view(torch.uint8)
++            _old = getattr(layer, "_d26_s", None)
++            if _old is not None and _old.shape == _s.shape:
++                _old.copy_(_s)
++            else:
++                layer._d26_s = _s.clone(memory_format=torch.contiguous_format)
+         replace_parameter(layer, "weight", weight.new_empty((0,)))
+         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
+         layer.b12x_warmup_provider = self
++        if self.phase is not None:
++            blockscaled = _import_b12x_blockscaled()
++            assert blockscaled is not None
++            layer.b12x_mxfp8_plans = plan_b12x_linear(
++                blockscaled,
++                layer.b12x_mxfp8_packed_weight,
++                "mxfp8",
++                self.phase,
++                getattr(layer, "b12x_mxfp8_plans", None),
++            )
++            self.register_phase_layer(layer)
++            if (
++                _d7.UPQ
++                and kMxfp8Dynamic in self.phase.activation_modes()
++                and not hasattr(layer, "_d7_bf16w")
++            ):
++                # D20: prequantized plans for block inputs from the FP8 HC up kernel.
++                layer._d20_plans = _d7.upq_plans(layer.b12x_mxfp8_packed_weight)
+ 
+     def get_b12x_warmup_unit(
+         self,
+@@ -112,6 +168,8 @@
+         token_counts: tuple[int, ...],
+         output_dtype: torch.dtype,
+     ) -> B12xWarmupUnit:
++        if self.phase is not None:
++            return self._get_phase_warmup_unit(layer, token_counts, output_dtype)
+         packed_weight = layer.b12x_mxfp8_packed_weight
+         device = torch.device(packed_weight.weight.values.device)
+ 
+@@ -144,10 +202,163 @@
+             compile=compile,
+         )
+ 
++    def _get_phase_warmup_unit(
++        self,
++        layer: torch.nn.Module,
++        token_counts: tuple[int, ...],
++        output_dtype: torch.dtype,
++    ) -> B12xWarmupUnit:
++        plans = layer.b12x_mxfp8_plans
++        mode = plans.quantized_mode
++        planned = {m for plan in plans.plans for m in plan.token_counts}
++        prefill_counts = set(plans.plan.token_counts)
++        covered = plans.decode_plan is not None and (
++            plans.cutoff is not None and plans.cutoff >= plans.capacity
++        )
++        packed_weight = layer.b12x_mxfp8_packed_weight
++
++        def compile() -> None:
++            for tokens in sorted(set(token_counts) | planned):
++                source = torch.zeros(
++                    (tokens, int(packed_weight.in_features)),
++                    dtype=output_dtype,
++                    device=packed_weight.weight.values.device,
++                )
++                self.apply_mode(layer, source, mode=mode)
++                if covered and tokens in prefill_counts:
++                    # A cutoff at or above every planned row count leaves
++                    # the A16 prefill plan to calls above it only.
++                    self.apply_mode(layer, source, mode=None)
++
++        d20_plans = getattr(layer, "_d20_plans", None)
++        if d20_plans:
++            _compile_phase = compile
++
++            def compile() -> None:
++                _compile_phase()
++                from b12x.gemm.blockscaled._linear import mxfp8_linear
++
++                k = int(packed_weight.in_features)
++                dev = packed_weight.weight.values.device
++                for m, plan in d20_plans.items():
++                    vals = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=dev)
++                    q = torch.full(
++                        (((m + 127) // 128) * (k // 128) * 512,),
++                        127,
++                        dtype=torch.uint8,
++                        device=dev,
++                    )
++                    probe = torch.zeros((m, k), dtype=output_dtype, device=dev)
++                    _d7.pq_set(probe, vals, q)
++                    mxfp8_linear(_d7.pq_get(probe), packed_weight, plan=plan, expected_m=m)
++                _d7._PQ[0] = None
++
++        return B12xWarmupUnit(
++            name="MXFP8",
++            # Every layer owns a plan that must be prepared before capture.
++            key=(type(self), *(plan.handle for plan in plans.plans), output_dtype),
++            compile=compile,
++        )
++
+     def apply_weights(
+         self,
+         layer: torch.nn.Module,
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
++        if self.phase is None:
++            return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
++        return self.apply_phase(layer, x, bias)
++
++    def apply_mode(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++        *,
++        mode: ActivationMode,
++    ) -> torch.Tensor:
++        if mode is not None and mode != kMxfp8Dynamic:
++            raise ValueError(f"b12x MXFP8 does not support activations {mode}")
++        if x.dtype != torch.bfloat16:
++            # b12x picks the activation mode per call for BF16 sources only.
++            raise ValueError(
++                "quantization_config.linear.phase on b12x MXFP8 requires BF16 "
++                f"activations (--dtype bfloat16), got {x.dtype}"
++            )
++        _s26 = getattr(layer, "_d26_s", None)
++        if (
++            _s26 is not None
++            and bias is None
++            and 1 <= x.numel() // x.shape[-1] <= _d7.D26_MAX_M
++            and _d7.pq_get(x) is None  # a prequantized (D20) input keeps its own path
++        ):
++            _x2 = x.reshape(-1, x.shape[-1])
++            if _x2.stride(1) != 1:
++                _x2 = _x2.contiguous()
++            _y = torch.ops.d7.mxgemv(
++                _x2, layer.b12x_mxfp8_packed_weight.weight.values, _s26
++            )
++            return _y.view(*x.shape[:-1], _y.shape[-1])
++        _d20 = getattr(layer, "_d20_plans", None)
++        if (
++            _d20 is not None
++            and bias is None
++            and mode is not None
++            and getattr(layer, "_d7_bf16w", None) is None
++        ):
++            _rows = x.numel() // x.shape[-1]
++            _plan = _d20.get(_rows)
++            _pq = _d7.pq_get(x) if _plan is not None else None
++            if _pq is not None:
++                from b12x.gemm.blockscaled._linear import mxfp8_linear
++
++                _y = mxfp8_linear(
++                    _pq, layer.b12x_mxfp8_packed_weight, plan=_plan, expected_m=_rows
++                )
++                return _y.view(*x.shape[:-1], _y.shape[-1])
++        _w16 = getattr(layer, "_d7_bf16w", None)
++        if (
++            _w16 is not None
++            and bias is None
++            and x.dtype == torch.bfloat16
++            and 1 <= x.numel() // x.shape[-1] <= _d7.MAX_M
++        ):
++            _x2 = x.reshape(-1, x.shape[-1])
++            if _x2.stride(1) != 1:
++                _x2 = _x2.contiguous()
++            return _d7.small_gemv(_x2, _w16).view(*x.shape[:-1], _w16.shape[0])
++        x_2d = x.reshape(-1, x.shape[-1])
++        if not (
++            _d7.SHPAD
++            and x_2d.stride(1) == 1
++            and x_2d.stride(0)
++            == int(layer.b12x_mxfp8_packed_weight.padded_in_features)
++            > x_2d.shape[1]
++        ):
++            x_2d = x_2d.contiguous()
++        # The plans cover every row count the scheduler can send. Vision-encoder
++        # linears can exceed that budget (main's unplanned MXFP8 path accepts
++        # them), so larger inputs run in planned chunks.
++        capacity = layer.b12x_mxfp8_plans.capacity
++        if x_2d.shape[0] <= capacity:
++            output = self._mm(layer, x_2d, mode)
++        else:
++            output = torch.cat([self._mm(layer, c, mode) for c in x_2d.split(capacity)])
++        if bias is not None:
++            output = output + bias
++        return output.view(*x.shape[:-1], output.shape[-1])
++
++    @staticmethod
++    def _mm(
++        layer: torch.nn.Module, x: torch.Tensor, mode: ActivationMode
++    ) -> torch.Tensor:
++        mxfp8 = _import_b12x_mxfp8()
++        assert mxfp8 is not None
++        plan, mode = layer.b12x_mxfp8_plans.select(x.shape[0], mode)
++        return mxfp8.mm(
++            x,
++            layer.b12x_mxfp8_packed_weight,
++            plan=plan,
++            required_mode=b12x_activation_mode(mode),
++        )
+--- a/vllm/model_executor/kernels/linear/cute_dsl/ll_bf16.py
++++ b/vllm/model_executor/kernels/linear/cute_dsl/ll_bf16.py
+@@ -29,8 +29,12 @@
+ 
+ # Default configs
+ _DEFAULT_DOTPROD_BS = 128
+-_DEFAULT_DOTPROD_MAX_M = 4
+-_DEFAULT_SPLITK_CONFIG = (6, 4)
++import os as _os
++
++# D42: SM12x router tuning by env. D42_SPLITK="s,n" replaces the default split-K
++# config (6, 4); D42_DOTMAX replaces the largest M that uses the dot-product kernel.
++_DEFAULT_DOTPROD_MAX_M = int(_os.environ.get("D42_DOTMAX", "4"))
++_DEFAULT_SPLITK_CONFIG = tuple(int(v) for v in _os.environ.get("D42_SPLITK", "6,4").split(","))
+ 
+ # ll_bf16 router shapes covered by warmup/tuning:
+ # (4096, 256)  # DSV4-Flash
+--- a/vllm/model_executor/layers/fused_moe/router/gate_linear.py
++++ b/vllm/model_executor/layers/fused_moe/router/gate_linear.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from functools import cache
+ 
++import os
+ import torch
+ from torch.nn.parameter import Parameter
+ 
+@@ -26,7 +27,7 @@
+ class GateLinear(ReplicatedLinear):
+     """MoE gate linear layer with multi-tier GEMM dispatch:
+ 
+-    1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 out,
++    1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 or bf16 out,
+        any shape w/ K divisible by 8)
+     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
+        model-specific shapes and batch limits, gfx950 any shape with M<=32)
+@@ -61,7 +62,12 @@
+     FP32_MAX_TOKENS = 32
+     # Largest batch for which tier 1 beats the cuBLAS epilogue. Subclasses
+     # whose router shape stays ahead further up the range may raise it.
+-    LL_BF16_MAX_TOKENS = 16
++    # D47_LLMAX: largest row count on the SM120 ll_bf16 tier (default 16, cuBLAS above).
++    LL_BF16_MAX_TOKENS = int(os.environ.get("D47_LLMAX", "16"))
++    # Output dtypes tier 1 can produce from its fp32 accumulator. A router
++    # without an explicit ``out_dtype`` emits the (bf16) activation dtype,
++    # see ``ll_bf16_out_dtype``.
++    LL_BF16_OUT_DTYPES = (torch.float32, torch.bfloat16)
+     # Largest batch for which tier 3 (ll_fp32w) beats cuBLAS.
+     LL_FP32W_MAX_TOKENS = 32
+     # On SM12x, ll_fp32w beats cuBLAS across measured router shapes up to
+@@ -118,6 +124,11 @@
+             return_bias=return_bias,
+         )
+         self.out_dtype = out_dtype
++        # The dtype tier 1 writes: the requested one, or the bf16 activation
++        # dtype when none was requested. Kernel warmup compiles for it.
++        self.ll_bf16_out_dtype: torch.dtype = (
++            out_dtype if out_dtype is not None else torch.bfloat16
++        )
+         self.is_hopper = is_hopper
+         self.cdna_version = cdna_version
+ 
+@@ -226,13 +237,34 @@
+             self.allow_ll_bf16_gemm = (
+                 is_ll_bf16_gemm_available()
+                 and self.weight.dtype == torch.bfloat16
+-                and self.out_dtype == torch.float32
++                and self.weight.shape[1] % 8 == 0
++                and self.ll_bf16_out_dtype in self.LL_BF16_OUT_DTYPES
+             )
+             self.allow_ll_fp32w_gemm = (
+                 is_ll_fp32w_gemm_available()
+                 and self.weight.dtype == torch.float32
+                 and self.out_dtype == torch.float32
+             )
++        elif (
++            os.environ.get("D10_LL_SM120", "0") == "1"
++            and current_platform.is_cuda()
++            and current_platform.is_device_capability_family(120)
++            and not bias
++            and not batch_invariant
++            and self.is_unquantized
++        ):
++            # D10_LL_SM120: on SM120 enable only tier 1 (ll_bf16_gemm). The other
++            # specialized tiers (fp32, bf16x3, ll_fp32w) stay SM90/SM100 only.
++            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
++                is_available as is_ll_bf16_gemm_available,
++            )
++
++            self.allow_ll_bf16_gemm = (
++                is_ll_bf16_gemm_available()
++                and self.weight.dtype == torch.bfloat16
++                and self.weight.shape[1] % 8 == 0
++                and self.ll_bf16_out_dtype in self.LL_BF16_OUT_DTYPES
++            )
+         elif self._sm120_ll_fp32w_router:
+             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
+                 is_available as is_ll_fp32w_gemm_available,
+@@ -332,8 +364,10 @@
+             self.allow_ll_bf16_gemm = (
+                 is_ll_bf16_gemm_available()
+                 and self.weight.dtype == torch.bfloat16
+-                and out_dtype == torch.float32
++                and self.weight.shape[1] % 8 == 0
++                and out_dtype in self.LL_BF16_OUT_DTYPES
+             )
++            self.ll_bf16_out_dtype = out_dtype
+         if self.allow_specialized_router_gemm or self._sm120_ll_fp32w_router:
+             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
+                 is_available as is_ll_fp32w_gemm_available,
+@@ -354,7 +388,7 @@
+     def forward(
+         self, x: torch.Tensor
+     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+-        # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
++        # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 or bf16 out,
+         # any dims w/ K divisible by 8)
+         if (
+             self.allow_ll_bf16_gemm
+@@ -365,7 +399,7 @@
+                 ll_bf16_gemm,
+             )
+ 
+-            output = ll_bf16_gemm(x, self.weight)
++            output = ll_bf16_gemm(x, self.weight, output_dtype=self.ll_bf16_out_dtype)
+             return self._return(output)
+ 
+         # Tier 5: ROCm bf16x3 router GEMM. Checked before tier 2 because both
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -6,6 +6,7 @@
+ """
+ 
+ import gc
++import os
+ import json
+ import sys
+ import time
+@@ -70,7 +71,7 @@
+ 
+ logger = init_logger(__name__)
+ 
+-_LL_BF16_WARMUP_M_RANGE = range(1, 17)
++_LL_BF16_WARMUP_M_RANGE = range(1, int(os.environ.get("D47_LLMAX", "16")) + 1)
+ 
+ 
+ @contextmanager
+@@ -133,10 +134,11 @@
+ 
+ def _ll_bf16_router_shapes_from_model(
+     model: torch.nn.Module,
+-) -> tuple[tuple[int, int], ...]:
++) -> dict[torch.dtype, tuple[tuple[int, int], ...]]:
++    """(K, E) router shapes per output dtype that tier 1 of GateLinear emits."""
+     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+ 
+-    shapes: set[tuple[int, int]] = set()
++    shapes: dict[torch.dtype, set[tuple[int, int]]] = {}
+     for module in model.modules():
+         if not isinstance(module, GateLinear):
+             continue
+@@ -147,8 +149,9 @@
+             continue
+         n, k = weight.shape
+         if k % 8 == 0:
+-            shapes.add((int(k), int(n)))
+-    return tuple(sorted(shapes))
++            out_dtype = getattr(module, "ll_bf16_out_dtype", torch.float32)
++            shapes.setdefault(out_dtype, set()).add((int(k), int(n)))
++    return {dtype: tuple(sorted(s)) for dtype, s in shapes.items()}
+ 
+ 
+ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
+@@ -156,24 +159,35 @@
+         is_available as is_ll_bf16_gemm_available,
+     )
+     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
++        ll_bf16_gemm_c1_pdl_kernel,
+         ll_bf16_gemm_kernel,
+     )
+ 
+     if not is_ll_bf16_gemm_available():
+         return
+ 
+-    shapes = _ll_bf16_router_shapes_from_model(model)
+-    if not shapes:
++    shapes_by_dtype = _ll_bf16_router_shapes_from_model(model)
++    if not shapes_by_dtype:
+         logger.debug_once(
+             "Skipping ll_bf16 router GEMM warmup: no bf16 GateLinear shapes found."
+         )
+         return
+ 
+-    logger.info_once("Warming up ll_bf16 router GEMM kernels for shapes: %s.", shapes)
+-    ll_bf16_gemm_kernel.warmup(
+-        shapes=shapes,
+-        m_values=_LL_BF16_WARMUP_M_RANGE,
+-    )
++    for out_dtype, shapes in shapes_by_dtype.items():
++        logger.info_once(
++            "Warming up ll_bf16 router GEMM kernels for shapes: %s (%s out).",
++            shapes,
++            out_dtype,
++        )
++        # ll_bf16_gemm picks the PDL weight-prefetch instance at M == 1.
++        ll_bf16_gemm_c1_pdl_kernel.warmup(
++            shapes=shapes, m_values=[1], output_dtype=out_dtype
++        )
++        ll_bf16_gemm_kernel.warmup(
++            shapes=shapes,
++            m_values=[m for m in _LL_BF16_WARMUP_M_RANGE if m > 1],
++            output_dtype=out_dtype,
++        )
+ 
+ 
+ def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
+--- a/vllm/model_executor/models/qwen3_moe.py
++++ b/vllm/model_executor/models/qwen3_moe.py
+@@ -28,6 +28,8 @@
+ from typing import Any
+ 
+ import torch
++
++import d7opt as _d7
+ import torch.nn.functional as F
+ from torch import nn
+ 
+@@ -124,11 +126,33 @@
+ 
+     def forward(self, x):
+         gate_up, _ = self.gate_up_proj(x)
+-        out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
++        _pk = getattr(
++            getattr(self.down_proj, "b12x_mxfp8_packed_weight", None), "padded_in_features", None
++        )
++        if (
++            _d7.SHPAD
++            and _pk is not None
++            and gate_up.dim() == 2
++            and 1 <= gate_up.shape[0] <= _d7.MAX_M
++            and int(_pk) > gate_up.shape[1] // 2
++        ):
++            out = _d7.silu_mul_pad(gate_up, int(_pk))
++        else:
++            out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+         out, _ = self.down_proj(out)
+ 
+         if self.expert_gate is not None:
+-            out = F.sigmoid(self.expert_gate(x)[0]) * out
++            if (
++                _d7.SHGATE
++                and x.dim() == 2
++                and out.dim() == 2
++                and 1 <= x.shape[0] <= _d7.MAX_M
++                and self.expert_gate.weight.dtype == torch.bfloat16
++                and x.stride(1) == 1
++            ):
++                out = _d7.shared_gate(x, self.expert_gate.weight.view(-1), out)
++            else:
++                out = F.sigmoid(self.expert_gate(x)[0]) * out
+ 
+         return out
+ 
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -22,6 +22,9 @@
+     )
+ """
+ 
++
++import d7opt as _d7
++
+ import torch
+ from torch import nn
+ 
+@@ -61,6 +64,20 @@
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
++from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase as _QMB
++
++
++class _D7HcQuant(_QMB):
++    def create_weights(self, *args, **kwargs):
++        pass
++
++    def apply(self, layer, *args, **kwargs):
++        raise NotImplementedError
++
++    def process_weights_after_loading(self, layer):
++        layer._d7_quant()
++
++
+ class GatedResidual(nn.Module):
+     """Gated HyperConnection with learnable low-rank mixing and injection.
+ 
+@@ -172,6 +189,7 @@
+         self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
+             (self.hidden_size, self.hc_lowrank), 9
+         )
++        self._d7_init()
+         if self._use_hc_up_gate_mix_small_m and (
+             current_platform.is_device_capability_family(100)
+             or current_platform.is_device_capability(90)
+@@ -191,6 +209,28 @@
+                 torch.accelerator.current_device_index(),
+             )
+ 
++    def _d7_init(self):
++        if _d7.HCDOWN or _d7.HCUP or _d7.ROUTER:
++            _d7.prealloc()
++        if _d7.HC8:
++            _d7.prealloc_hc8()
++            self.quant_method = _D7HcQuant()
++
++    def _d7_quant(self):
++        if self.use_combine:
++            q, sc = _d7.quant_rows_fp8(self.input_mix_weight_down_block_inject.weight.data)
++            self.register_buffer("_d7_wd8", q, persistent=False)
++            self.register_buffer("_d7_sd8", sc, persistent=False)
++        q, sc = _d7.quant_rows_fp8(self.input_mix_weight_up.weight.data)
++        self.register_buffer("_d7_wu8", q, persistent=False)
++        self.register_buffer("_d7_su8", sc, persistent=False)
++        if _d7.HC8PRE:
++            if self.use_combine:
++                p = self.input_mix_weight_down_block_inject.weight
++                p.data = _d7.hc8pre_scratch("hcw_down", p.data)
++            p = self.input_mix_weight_up.weight
++            p.data = _d7.hc8pre_scratch("hcw_up", p.data)
++
+     def _down_and_inject(
+         self, xn: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+@@ -199,6 +239,16 @@
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+         num_tokens = xn.shape[0]
++        if _d7.HC8 and 1 <= num_tokens <= _d7.HC8_MAXM and xn.stride(1) == 1:
++            out = torch.ops.d7.hc_down8(xn, self._d7_wd8, self._d7_sd8, self.hc_lowrank, self.hc_count)
++            return out[:, : self.hc_lowrank], out[:, self.hc_lowrank : self.hc_lowrank + self.hc_count]
++        if _d7.HC8PRE:
++            _d7.deq_rows_fp8(self._d7_wd8, self._d7_sd8, self.input_mix_weight_down_block_inject.weight)
++        if _d7.HCDOWN and 1 <= num_tokens <= _d7.MAX_M and xn.stride(1) == 1:
++            out = torch.ops.d7.hc_down(
++                xn, self.input_mix_weight_down_block_inject.weight, self.hc_lowrank, self.hc_count
++            )
++            return out[:, : self.hc_lowrank], out[:, self.hc_lowrank : self.hc_lowrank + self.hc_count]
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         is_plain_linear = isinstance(
+             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+@@ -242,6 +292,22 @@
+         w_up = self.input_mix_weight_up.weight
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
++        if _d7.HC8 and not lora and self.hc_count == 4 and 1 <= num_tokens <= _d7.HC8_MAXM:
++            if (
++                _d7.UPQ
++                and num_tokens in _d7.UPQ_M
++                and not torch.compiler.is_compiling()
++            ):
++                out, vals, q = torch.ops.d7.hc_up8q(
++                    lowrank, xn, self._d7_wu8, self._d7_su8, self.hc_count
++                )
++                _d7.pq_set(out, vals, q)
++                return out
++            return torch.ops.d7.hc_up8(lowrank, xn, self._d7_wu8, self._d7_su8, self.hc_count)
++        if _d7.HC8PRE:
++            _d7.deq_rows_fp8(self._d7_wu8, self._d7_su8, w_up)
++        if _d7.HCUP and not lora and self.hc_count == 4 and 1 <= num_tokens <= _d7.MAX_M:
++            return torch.ops.d7.hc_up(lowrank, xn, w_up, self.hc_count)
+         sm100 = current_platform.is_device_capability_family(100)
+         sm90 = current_platform.is_device_capability(90)
+         sm120 = current_platform.is_device_capability_family(120)
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -1042,14 +1042,18 @@
+         else torch.uint8
+     )
+     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
++    fp8_warmed: tuple = ()
+     if qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
+-        return qsa_fp8.warmup_qsa_fp8_decode(
++        fp8_warmed = qsa_fp8.warmup_qsa_fp8_decode(
+             kv_cache,
+             block_table,
+             num_query_heads=num_query_heads,
+             block_topk=block_topk,
+             compress_ratio=compress_ratio,
+         )
++        # D22: sm_120 keeps split-K above D22_MAX base programs, so warm both.
++        if not qsa_fp8.d22_on():
++            return fp8_warmed
+     num_kv_heads = key_cache.shape[2]
+     group_size = num_query_heads // num_kv_heads
+     block_m = triton.next_power_of_2(group_size)
+@@ -1183,7 +1187,7 @@
+                 grid=(num_rows, num_query_heads),
+             )
+         warmed.append((block_n, num_splits, warps))
+-    return tuple(warmed)
++    return tuple(fp8_warmed) + tuple(warmed)
+ 
+ 
+ def qsa_store_cache_rows(
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_fp8.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_fp8.py
+@@ -10,6 +10,7 @@
+ qsa.py's qsa_sparse_paged_attention dispatches here via use_fp8_decode_kernel.
+ """
+ 
++import os
+ from functools import lru_cache
+ 
+ import torch
+@@ -32,6 +33,21 @@
+     return current_platform.is_device_capability_family(100)
+ 
+ 
++# D22 (local): the fp8 kernel on sm_120 as well, up to D22_MAX base programs.
++D22 = os.environ.get("D22_QSAFP8", "0") == "1"
++D22_MAX = int(os.environ.get("D22_QSAFP8_MAX", "1024"))
++
++
++@lru_cache(maxsize=1)
++def _is_sm120() -> bool:
++    return current_platform.get_device_capability() == (12, 0)
++
++
++def d22_on() -> bool:
++    """True when D22 routes sm_120 fp8 logical-index batches here."""
++    return D22 and _is_sm120()
++
++
+ @lru_cache(maxsize=1)
+ def _is_sm121() -> bool:
+     """True on sm_121 (DGX Spark GB10): enables the 48-SM fp8 decode table."""
+@@ -381,11 +397,12 @@
+ 
+ 
+ def use_fp8_decode_kernel(base_programs: int, cache_dtype: torch.dtype) -> bool:
+-    """All Blackwell fp8 logical-index batches take qsa_sparse_paged_decode."""
++    """sm_100 fp8 logical-index batches take qsa_sparse_paged_decode, and with D22
++    sm_120 batches up to D22_MAX base programs (split-K above)."""
+     return (
+         base_programs > 0
+         and cache_dtype == torch.float8_e4m3fn
+-        and (_is_sm100_family() or _is_sm121())
++        and (_is_sm100_family() or _is_sm121() or (d22_on() and base_programs <= D22_MAX))
+     )
+ 
+ 
+@@ -407,6 +424,15 @@
+ )
+ _DECODE_DEFAULT_CONFIG = (64, 1, 5, False)
+ 
++# D22: measured on RTX 5090 (sm_120, 170 SMs) with 6 query heads, 1 KV head, head_dim 256,
++# page 1600, 512 selected blocks of 4 tokens, 32K context.
++_SM120_DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
++    (12, 64, 64, 5, True),
++    (32, 32, 8, 5, True),
++    (256, 32, 8, 3, False),
++)
++_SM120_DECODE_DEFAULT_CONFIG = (32, 4, 3, False)
++
+ # (max_base_programs, block_n, target_splits, num_stages, fused_slots)
+ # Tuned on DGX Spark GB10 (sm_121, 48 SMs, LPDDR5x): size split-K to 1-2 waves
+ # (48-96 CTAs) with fused page-table lookups up to bp=48 to avoid LPDDR5x
+@@ -427,11 +453,15 @@
+ ) -> tuple[int, int, int, int, int, bool, bool]:
+     """Select (block_n, num_tiles, num_splits, num_warps, num_stages,
+     fused_slots, use_pdl) for Blackwell fp8 sparse attention."""
+-    table, (block_n, target_splits, num_stages, fused_slots) = (
+-        (_SM121_DECODE_CONFIG_TABLE, _SM121_DECODE_DEFAULT_CONFIG)
+-        if _is_sm121()
+-        else (_DECODE_CONFIG_TABLE, _DECODE_DEFAULT_CONFIG)
+-    )
++    if d22_on():
++        table, (block_n, target_splits, num_stages, fused_slots) = (
++            _SM120_DECODE_CONFIG_TABLE, _SM120_DECODE_DEFAULT_CONFIG)
++    elif _is_sm121():
++        table, (block_n, target_splits, num_stages, fused_slots) = (
++            _SM121_DECODE_CONFIG_TABLE, _SM121_DECODE_DEFAULT_CONFIG)
++    else:
++        table, (block_n, target_splits, num_stages, fused_slots) = (
++            _DECODE_CONFIG_TABLE, _DECODE_DEFAULT_CONFIG)
+     for max_bp, bn, splits, stages, fused in table:
+         if base_programs <= max_bp:
+             block_n, target_splits, num_stages, fused_slots = bn, splits, stages, fused
+--- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
++++ b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+@@ -4,6 +4,8 @@
+ 
+ from collections.abc import Sequence
+ 
++import os as _d69_os
++_D69_PLETP_SP = _d69_os.environ.get("D69_PLETP_SP", "0") == "1"
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+@@ -22,6 +24,7 @@
+     is_conv_state_dim_first,
+ )
+ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
++import d7opt as _d7
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.attention.backends.short_conv_attn import (
+     PleShortConvAttentionBackend,
+@@ -66,6 +69,10 @@
+ 
+ 
+ class Qwen4ExpPLELayer(nn.Module, MambaBase):
++    # The spec-decode conv reads and writes only the running block: its
++    # window holds the draft rows (see PleShortConvAttentionMetadataBuilder).
++    uses_speculative_state_blocks = False
++
+     def __init__(
+         self,
+         config: Qwen4ExpTextConfig,
+@@ -112,6 +119,23 @@
+             params_dtype=model_config.dtype,
+             use_sequence_parallel=self.use_sequence_parallel,
+         )
++        # D35: decode-time tensor-parallel kv_proj (see d7opt.ple_kv_op).
++        from vllm.distributed import (
++            get_tensor_model_parallel_rank,
++            get_tensor_model_parallel_world_size,
++        )
++
++        self._d35_tp = get_tensor_model_parallel_world_size()
++        self._d35_rank = get_tensor_model_parallel_rank()
++        self._d35_ok = (
++            _d7.D35
++            and self._d35_tp > 1
++            # D69: HC-SP splits only batches of >= D16_HCSP_MIN tokens, so every rank
++            # holds > D35_MAX_M rows there and ple_kv falls back to the full linear;
++            # decode batches (<= D35_MAX_M rows) are never split.
++            and (not use_sequence_parallel or _D69_PLETP_SP)
++            and (self.hc_hidden_size + self.hidden_size) % self._d35_tp == 0
++        )
+         # Projection weights stay replicated even when their token rows are sharded.
+         self.kv_proj = MergedColumnParallelLinear(
+             int(config.ple_embed_dim),
+@@ -420,8 +444,12 @@
+         ngram_context: torch.Tensor,
+     ) -> torch.Tensor:
+         input_ids = input_ids.reshape(-1)
++        # D16: token rows are sharded only for large batches.
++        sp = self.use_sequence_parallel and (
++            hidden_states.shape[0] < input_ids.shape[0]
++        )
+         if (
+-            not self.use_sequence_parallel
++            not sp
+             and input_ids.shape[0] != hidden_states.shape[0]
+         ):
+             raise ValueError(
+@@ -437,7 +465,21 @@
+         )
+         assert embeddings.shape[0] == hidden_states.shape[0]
+         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
+-        kv, _ = self.kv_proj(embeddings)
++        # D69: the D35 all-gather needs the same token rows on every rank, so never
++        # on a split (sp) batch, whatever D16_HCSP_MIN and D35_MAX_M are set to.
++        if (
++            self._d35_ok
++            and not sp
++            and type(self.kv_proj.quant_method).__name__ == "UnquantizedLinearMethod"
++        ):
++            kv = torch.ops.d7.ple_kv(
++                embeddings.reshape(-1, embeddings.shape[-1]),
++                self.kv_proj.weight,
++                self._d35_rank,
++                self._d35_tp,
++            ).view(*embeddings.shape[:-1], -1)
++        else:
++            kv, _ = self.kv_proj(embeddings)
+         key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
+         gated_output, conv_input = ple_gate(
+             key,
+@@ -448,7 +490,7 @@
+             self.norm_conv.weight,
+             self.norm_key.eps,
+         )
+-        if self.use_sequence_parallel:
++        if sp:
+             # Only convolution needs full tokens. Add residuals on local shards.
+             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
+             # Metadata may omit padding tokens or all tokens during profiling.
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -648,6 +648,12 @@
+             embeddings = embedding(ngram_ids).flatten(-2)
+         if not self.use_sequence_parallel:
+             return embeddings
++        if hidden_states.shape[0] >= input_ids.shape[0]:
++            # D16: replicated batch. Combine the vocabulary owners as the
++            # embedding does itself without SP.
++            if self.use_reduce_scatter:
++                embeddings = embedding._reduce_etp_embeddings(embeddings)
++            return embeddings
+         return self._sp_shard_embeddings(embeddings)
+ 
+     def start_prefetch(
+--- a/vllm/model_executor/model_loader/utils.py
++++ b/vllm/model_executor/model_loader/utils.py
+@@ -228,6 +228,7 @@
+     """
+     # Reclaim memory when an explicit lm_head has been
+     # loaded, but it is identical to the input embeddings.
++    from vllm.model_executor.kernels.linear import check_linear_phase_served
+     from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+     from vllm.model_executor.layers.quantization.online.moe_base import (
+         OnlineMoEMethodBase,
+@@ -293,6 +294,17 @@
+             release_device_memory_under_pressure(target_device)
+ 
+     finalize_model_weights(model, target_device)
++    check_linear_phase_served(model)
++    # D73: attach the MTP draft layer's bf16 self_attn qkv/o_proj to the
++    # private FlashInfer CuTe-DSL kernel wrapper (D73_LIN=1).
++    import d7opt as _d7
++
++    if _d7.D73:
++        _n0 = len(_d7._D73_DONE)
++        for _name, _module in model.named_modules():
++            _d7.d73_attach(_module, _name)
++        _new = _d7._D73_DONE[_n0:]
++        print(f"D73 attached {len(_new)} linears: {_new}", flush=True)
+ 
+ 
+ @contextmanager

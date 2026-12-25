@@ -1,0 +1,932 @@
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -414,6 +414,40 @@
+     def supports_sharded_sequential_sampling(self) -> bool:
+         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+ 
++    def all_reduce_add(self, input_, input2):
++        """D17: all_reduce(input_ + input2) in the FlashInfer PCIe IPC kernel,
++        only when all_reduce(input_) would pick that backend. None otherwise."""
++        fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
++        if fi_pcie_ipc_ar_comm is None or not fi_pcie_ipc_ar_comm.should_use(input_):
++            return None
++        if not (
++            input2.is_contiguous()
++            and input2.shape == input_.shape
++            and input2.dtype == input_.dtype
++            and input2.device == input_.device
++        ):
++            return None
++        fi_ar_comm = self.fi_ar_comm
++        if (
++            fi_ar_comm is not None
++            and not fi_ar_comm.disabled
++            and fi_ar_comm.should_use_fi_ar(input_)
++        ):
++            return None
++        if self.pynccl_comm is not None and should_nccl_symm_mem_allreduce(
++            self.pynccl_comm.world_size, input_
++        ):
++            return None
++        qr_comm = self.qr_comm
++        if (
++            qr_comm is not None
++            and not qr_comm.disabled
++            and qr_comm.should_quick_allreduce(input_)
++        ):
++            return None
++        workspace = fi_pcie_ipc_ar_comm.workspace
++        return workspace.all_reduce_add(input_, input2)
++
+     def all_reduce(self, input_):
+         fi_ar_comm = self.fi_ar_comm
+         use_fi_ar = (
+@@ -548,6 +582,10 @@
+         if dim == 0 and should_nccl_symm_mem_ag_rs():
+             return self._all_gather_symm_mem(input_.contiguous())
+ 
++        _ag = self._d7_try_ag(input_, dim)
++        if _ag is not None:
++            return _ag
++
+         pynccl_comm = self.pynccl_comm
+         if pynccl_comm is None or pynccl_comm.disabled:
+             return super().all_gather(input_, dim)
+@@ -580,6 +618,48 @@
+             + input_size[dim + 1 :]
+         )
+ 
++    _d7_ag_ws = None
++    _d7_ag_maxb = 0
++    _d7_ag_seen = None
++
++    def _d7_try_ag(self, input_: torch.Tensor, dim: int):
++        ws = self._d7_ag_ws
++        if ws is None:
++            return None
++        nbytes = input_.numel() * input_.element_size()
++        size = input_.size()
++        ok = (
++            0 < nbytes <= self._d7_ag_maxb
++            and input_.is_cuda
++            and input_.is_contiguous()
++            and input_.dim() >= 1
++            and size[0] > 0
++        )
++        v = None
++        if ok:
++            row_bytes = nbytes // size[0]
++            ok = row_bytes % 16 == 0
++            if ok:
++                v = input_.reshape(size[0], -1).view(torch.uint8).view(torch.bfloat16)
++                ok = ws.supports(v)
++        if self._d7_ag_seen is not None and len(self._d7_ag_seen) < 64:
++            key = (tuple(size), str(input_.dtype), dim, bool(ok))
++            if key not in self._d7_ag_seen:
++                self._d7_ag_seen.add(key)
++                logger.info("D7AG shape=%s dtype=%s dim=%d ipc=%s", *key)
++        if not ok:
++            return None
++        out = ws.all_gather(v)
++        out = out.view(torch.uint8).view(input_.dtype).reshape(
++            (self.world_size * size[0],) + tuple(size[1:])
++        )
++        if dim == 0:
++            return out
++        out = out.reshape((self.world_size,) + tuple(size)).movedim(0, dim)
++        return out.reshape(
++            size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
++        )
++
+     def _maybe_aiter_all_gather(
+         self, input_: torch.Tensor, dim: int
+     ) -> torch.Tensor | None:
+--- a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
+@@ -271,13 +271,18 @@
+         # sync makes that assertion explicit before relaxing FlashInfer's
+         # single-stream guard. Captured launches themselves are exempt from the
+         # guard, while capture warmups execute and bind to the capture stream.
++        agws = getattr(self, "_d7_ag_ws", None)
+         torch.accelerator.synchronize(self.device)
+         workspace.rebind_stream()
++        if agws is not None:
++            agws.rebind_stream()
+         try:
+             yield
+         finally:
+             torch.accelerator.synchronize(self.device)
+             workspace.rebind_stream()
++            if agws is not None:
++                agws.rebind_stream()
+ 
+     def destroy(self) -> None:
+         workspace = self.workspace
+@@ -329,3 +334,30 @@
+         capture_sizes=capture_sizes,
+         tune_cache=tune_cache,
+     )
++    import os
++    maxb = int(os.environ.get("D7_AG_MAXB", "0"))
++    if maxb > 0 and pcie_comm.workspace is not None:
++        torch.accelerator.synchronize(pcie_comm.device)
++        agws = flashinfer_comm.PcieIpcAllGatherWorkspace(
++            group=pcie_comm.group,
++            max_numel=maxb // 2,
++            dtype=torch.bfloat16,
++        )
++        tune = os.environ.get("D7_AG_TUNE", "")
++        if tune:
++            # "rows:hidden_bf16,..." exact shapes seen in the D7AG log
++            shapes = [tuple(int(x) for x in s.split(":")) for s in tune.split(",")]
++            for rows in sorted({r for r, _ in shapes}):
++                pass
++            agws.rebind_stream()
++            hid = sorted({h for _, h in shapes})
++            agws._tuning_state.tune_batches = tuple(sorted({r for r, _ in shapes}))
++            agws.tune(hid)
++        torch.accelerator.synchronize(pcie_comm.device)
++        agws.rebind_stream()
++        pcie_comm._d7_ag_ws = agws
++        communicator._d7_ag_ws = agws
++        communicator._d7_ag_maxb = maxb
++        if os.environ.get("D7_AG_LOG", "1") == "1" and tp_group.rank_in_group == 0:
++            communicator._d7_ag_seen = set()
++        logger.info("D7AG FlashInfer PCIe IPC all-gather on, max_bytes=%d", maxb)
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -4,9 +4,16 @@
+ from contextlib import nullcontext
+ from typing import TYPE_CHECKING, cast
+ 
++import os
++
+ import torch
+ import torch.nn.functional as F
+ 
++# D17: sum shared and routed MoE outputs inside the PCIe IPC all-reduce.
++_D17_ARADD = os.environ.get("D17_ARADD", "0") == "1"
++_D67 = os.environ.get("D67_HCSP_AR", "0") == "1"
++_D67_MIN = int(os.environ.get("D16_HCSP_MIN", "1024"))
++
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.config.parallel import ExpertPlacementStrategy
+ from vllm.distributed import (
+@@ -845,10 +852,67 @@
+             )
+         else:
+             fused_output = self.apply_routed_output_transform(fused_output)
++            if (
++                _D17_ARADD
++                and shared_output is not None
++                and og_hidden_dim_post_xform is None
++                and not fused_output_is_reduced
++                and not self.moe_config.is_sequence_parallel
++                and (
++                    not self.moe_config.skip_final_all_reduce
++                    # D67: under HC-SP the model reduces MoE partial sums itself, except
++                    # for unsplit batches (< D16_HCSP_MIN rows), where the all-reduce
++                    # (with the shared output added in the kernel) happens here and the
++                    # model skips its own all-reduce for the same row-count test.
++                    or (
++                        _D67
++                        and self.moe_config.pcp_size == 1
++                        and self.moe_config.dp_size == 1
++                        and fused_output.shape[0] < _D67_MIN
++                    )
++                )
++                and self.moe_config.tp_size > 1
++                and shared_output.dim() == 2
++                and fused_output.is_contiguous()
++                and shared_output.is_contiguous()
++                and not torch.compiler.is_compiling()
++            ):
++                # D17: add the shared output inside the all-reduce kernel. Not
++                # under DBO microbatches, whose all-reduce hand-off lives in
++                # GroupCoordinator._all_reduce_out_place.
++                from vllm.distributed import get_tp_group
++                from vllm.v1.worker.ubatching import dbo_enabled
++
++                tp = get_tp_group()
++                comm = tp.device_communicator
++                reduced = (
++                    comm.all_reduce_add(fused_output, shared_output)
++                    if tp.world_size > 1
++                    and not dbo_enabled()
++                    and hasattr(comm, "all_reduce_add")
++                    else None
++                )
++                if reduced is not None:
++                    return self._maybe_add_zero_expert_output(reduced)
+             result = (
+                 fused_output if shared_output is None else shared_output + fused_output
+             )
+ 
++        if (
++            _D67
++            and self.moe_config.skip_final_all_reduce
++            and self.moe_config.tp_size > 1
++            and self.moe_config.pcp_size == 1
++            and self.moe_config.dp_size == 1
++            and not self.moe_config.is_sequence_parallel
++            and not fused_output_is_reduced
++            and result.shape[0] < _D67_MIN
++        ):
++            # D67 fallback: the model skips its all-reduce for unsplit HC-SP batches,
++            # so reduce here when the fused D17 path above was not taken.
++            from vllm.distributed import tensor_model_parallel_all_reduce
++
++            result = tensor_model_parallel_all_reduce(result)
+         result = self._maybe_reduce_final_output(
+             result, og_hidden_dim_post_xform, fused_output_is_reduced
+         )
+--- a/vllm/models/qwen4_exp/common/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
+@@ -8,8 +8,10 @@
+ """
+ 
+ import mmap
++import os
+ import threading
+ import weakref
++_D7_PLEAR = os.environ.get("D7_PLEAR", "0") == "1"
+ from abc import ABC, abstractmethod
+ from typing import ClassVar
+ 
+@@ -182,6 +184,14 @@
+             # Each vocabulary row has one owner, so reduce the raw FP8 bytes.
+             reduced = self.parallel_group.all_reduce(embeddings.view(torch.int8))
+             return reduced.view(embeddings.dtype)
++        if (
++            _D7_PLEAR
++            and embeddings.is_contiguous()
++            and embeddings.numel() % 2560 == 0
++            and 0 < embeddings.numel() // 2560 <= 2048
++        ):
++            flat = embeddings.view(-1, 2560)
++            return self.parallel_group.all_reduce(flat).view(embeddings.shape)
+         return self.parallel_group.all_reduce(embeddings)
+ 
+     @abstractmethod
+--- a/flashinfer/comm/pcie_ipc_ar.py
++++ b/flashinfer/comm/pcie_ipc_ar.py
+@@ -59,6 +59,22 @@
+ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+ 
+ 
++_D17_ARADD = os.environ.get("D17_ARADD", "0") == "1"
++_D17_SRC = os.environ.get("D17_SRC", "/d17fi")
++
++
++def _gen_d17_pcie_ipc_comm_module():
++    # D17: the all-reduce with a second input, JIT-built from our sources under
++    # its own name so the AOT cache of the stock module is not used for it.
++    from ..jit.core import gen_jit_spec
++
++    return gen_jit_spec(
++        "d17b_pcie_ipc_comm",
++        [os.path.join(_D17_SRC, "csrc", "pcie_ipc_all_reduce.cu")],
++        extra_ldflags=["-lcuda"],
++    )
++
++
+ def _spin_timeout_ns() -> int:
+     """``FLASHINFER_PCIE_IPC_TIMEOUT_S``: seconds a rank may wait for a peer.
+ 
+@@ -90,15 +106,18 @@
+ 
+ @functools.cache
+ def get_pcie_ipc_comm_module():
+-    timeout_ns = _spin_timeout_ns()
+-    # Without a timeout, call the generator with no argument: benchmarks and
+-    # tests swap it for zero-argument debug generators.
+-    spec = (
+-        gen_pcie_ipc_comm_module(timeout_ns)
+-        if timeout_ns
+-        else gen_pcie_ipc_comm_module()
+-    )
+-    module = spec.build_and_load()
++    if _D17_ARADD:
++        module = _gen_d17_pcie_ipc_comm_module().build_and_load()
++    else:
++        timeout_ns = _spin_timeout_ns()
++        # Without a timeout, call the generator with no argument: benchmarks and
++        # tests swap it for zero-argument debug generators.
++        spec = (
++            gen_pcie_ipc_comm_module(timeout_ns)
++            if timeout_ns
++            else gen_pcie_ipc_comm_module()
++        )
++        module = spec.build_and_load()
+ 
+     @register_custom_op("flashinfer::pcie_ipc_workspace_size", mutates_args=[])
+     def workspace_size(
+@@ -136,11 +155,26 @@
+             handle, inp, out, blocks, threads, variant, enable_pdl
+         )
+ 
++    def all_reduce_add(
++        handle: int,
++        inp: torch.Tensor,
++        inp2: torch.Tensor,
++        out: torch.Tensor,
++        blocks: int,
++        threads: int,
++        variant: int,
++        enable_pdl: bool,
++    ) -> None:
++        module.pcie_ipc_all_reduce_add(
++            handle, inp, inp2, out, blocks, threads, variant, enable_pdl
++        )
++
+     return SimpleNamespace(
+         workspace_size=workspace_size,
+         init=init,
+         dispose=dispose,
+         all_reduce=all_reduce,
++        all_reduce_add=all_reduce_add if _D17_ARADD else None,
+         memop_supported=module.pcie_ipc_memop_supported,
+         set_memop_enabled=module.pcie_ipc_set_memop_enabled,
+         set_ce_slow_hops=module.pcie_ipc_set_ce_slow_hops,
+@@ -349,6 +383,20 @@
+         self.memop_supported = self.world_size in (4, 8) and all(
+             entry["memop_supported"] for entry in prepared
+         )
++        # D60: the header picks the int8 kernel from per-process environment
++        # variables. Ranks that disagreed would launch different kernels for
++        # one collective and hang, so every rank must see the same settings.
++        self._joint_check(
++            {
++                "error": None,
++                "d60": [
++                    os.environ.get("D60_I8", "0"),
++                    os.environ.get("D60_MINN", ""),
++                    os.environ.get("D60_MAXN", ""),
++                ],
++            },
++            "checking D60 settings",
++        )
+         # Only the pipelined ring reads the mask, and only stream-publication
+         # groups run it. Every rank derived it from the same gathered probe.
+         if self.memop_supported:
+@@ -807,6 +855,35 @@
+         self._launch(inp, out, config, enable_pdl)
+         return out
+ 
++    def all_reduce_add(
++        self, inp: torch.Tensor, inp2: torch.Tensor
++    ) -> Optional[torch.Tensor]:
++        """D17: all_reduce(inp + inp2), or None when this call cannot do it.
++
++        Only the TP4 SM kernels read the second input. The caller falls back to
++        an add and the ordinary all-reduce on None, before any collective is
++        issued, and every rank makes the same decision from the same shape.
++        """
++        mod = get_pcie_ipc_comm_module()
++        if mod.all_reduce_add is None or self.world_size != 4:
++            return None
++        config = self.tuned_launch_config(inp)
++        if config is None or int(config.variant) not in (0, 1, 2):
++            return None
++        self._check_stream()
++        out = torch.empty_like(inp)
++        mod.all_reduce_add(
++            self.handle,
++            inp,
++            inp2,
++            out,
++            config.blocks,
++            config.threads,
++            int(config.variant),
++            False,
++        )
++        return out
++
+     def _launch(
+         self,
+         inp: torch.Tensor,
+--- a/flashinfer/comm/pcie_ipc_tuning.py
++++ b/flashinfer/comm/pcie_ipc_tuning.py
+@@ -38,6 +38,36 @@
+ tuned answer cannot be used.
+ """
+ 
++import os as _d60_os
++_D60_I8 = _d60_os.environ.get("D60_I8", "0") == "1"
++_D60_MINN = int(_d60_os.environ.get("D60_MINN", str(24 * 2560)))
++_D60_MAXN = int(_d60_os.environ.get("D60_MAXN", str(32 * 2560)))
++
++
++def _d60_launch(t, config, world_size):
++    """True when this launch runs the int8 D60 kernel: the header's d60_enabled() window plus
++    the dispatch conditions (TP4, kStaged, threads % 32 == 0). Every other launch is exact."""
++    n = t.numel()
++    return (_D60_I8 and world_size == 4 and config.variant == IpcVariant.STAGED
++            and int(config.threads) % 32 == 0 and t.dtype == torch.bfloat16
++            and n % 128 == 0 and n // 128 >= 4 and _D60_MINN <= n <= _D60_MAXN)
++
++
++def _d60_wrong(out, ref):
++    """Per-128-group error bound for the int8 kernel on the tuner's inputs.
++
++    Each rank's contribution is quantized with step cmax/127 (error <= cmax/254), the
++    owner's sum once more with step gmax/127 (<= gmax/254), and the result is rounded
++    to bf16 (<= 2**-8 * |v|). The tuner draws non-negative integers below
++    INIT_MAX_VALUE, so cmax <= min(gmax, INIT_MAX_VALUE - 1). With 4 ranks and sums up
++    to 60 the bound stays below 0.71, so an off-by-one integer result is rejected.
++    """
++    r = ref.float().reshape(-1, 128)
++    o = out.float().reshape(-1, 128)
++    gmax = r.abs().amax(dim=1, keepdim=True)
++    cmax = gmax.clamp(max=float(INIT_MAX_VALUE - 1))
++    tol = (4.0 * cmax + gmax) / 254.0 + (2.0 ** -8) * r.abs() + 1e-3
++    return (~torch.isfinite(o)).any() | ((o - r).abs() > tol).any()
+ import os
+ import warnings
+ from functools import lru_cache
+@@ -738,7 +768,11 @@
+                 if r == 0:
+                     # Enqueued after the closing event: inside the span, the
+                     # ranking would be timing a full-payload compare too.
+-                    wrong[i] = torch.ne(out, ref).any()
++                    if _d60_launch(inp, config, ws.world_size):
++                        # D60: only the int8 kernel's own launches get a (per-group) tolerance.
++                        wrong[i] = _d60_wrong(out, ref)
++                    else:
++                        wrong[i] = torch.ne(out, ref).any()
+         reduce_verdict(wrong, ws.group)
+ 
+         verdict = wrong.tolist()
+--- a/d17fi/csrc/pcie_ipc_all_reduce.cu
++++ b/d17fi/csrc/pcie_ipc_all_reduce.cu
+@@ -17,7 +17,8 @@
+ 
+ #include <cstdint>
+ 
+-#include "flashinfer/comm/pcie_ipc_all_reduce.cuh"
++// D17: the modified header, found before the installed one of the same guard.
++#include "../include/flashinfer/comm/pcie_ipc_all_reduce.cuh"
+ #include "flashinfer/comm/pcie_ipc_ce_ring.cuh"
+ #include "tvm_ffi_utils.h"
+ 
+@@ -66,7 +67,14 @@
+ // written twice as the second one grows.
+ template <typename T>
+ cudaError_t dispatch_one(const PcieIpcHandle* h, const T* in, T* out, int64_t numel, int blocks,
+-                         int threads, fi::Variant algo, bool use_pdl, cudaStream_t stream) {
++                         int threads, fi::Variant algo, bool use_pdl, cudaStream_t stream,
++                         const T* in2 = nullptr) {
++  // D17: the optional second input is read only by the TP4 SM kernels.
++  if (in2 != nullptr &&
++      (algo == fi::Variant::kCopyEngineRingPiped || algo == fi::Variant::kCopyEngineRingMemop ||
++       algo == fi::Variant::kCopyEngineRing || algo == fi::Variant::kCopyEngineIsland)) {
++    return cudaErrorInvalidValue;
++  }
+   if (algo == fi::Variant::kCopyEngineRingPiped) {
+     return fi::ce_ring_all_reduce_piped<T>(in, out, numel, h->rank, h->world_size, h->ce, blocks,
+                                            threads, stream);
+@@ -84,7 +92,7 @@
+                                             h->layout, h->ce, blocks, threads, stream);
+   }
+   return fi::all_reduce<T>(in, out, numel, h->views, h->rank, h->world_size, h->max_blocks,
+-                           h->max_numel, blocks, threads, algo, use_pdl, stream);
++                           h->max_numel, blocks, threads, algo, use_pdl, stream, in2);
+ }
+ 
+ // Streams and events for the copy-engine ring. Non-blocking so the side streams
+@@ -274,8 +282,11 @@
+  *        \c variant is a fi::Variant and the (world_size, variant) pairs that
+  *        dispatch are listed in pcie_ipc_all_reduce.cuh.
+  */
+-void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t blocks,
+-                         int64_t threads, int64_t variant, bool enable_pdl) {
++// D17: shared body of pcie_ipc_all_reduce and pcie_ipc_all_reduce_add. inp2 is
++// nullptr for the plain all-reduce.
++static void d17_all_reduce_impl(fptr_t handle, TensorView inp, const void* inp2, TensorView out,
++                                int64_t blocks, int64_t threads, int64_t variant,
++                                bool enable_pdl) {
+   auto* h = reinterpret_cast<PcieIpcHandle*>(handle);
+   ffi::CUDADeviceGuard device_guard(inp.device().device_id);
+   auto stream = get_stream(inp.device());
+@@ -376,12 +387,14 @@
+       err = dispatch_one<nv_bfloat16>(h, static_cast<const nv_bfloat16*>(inp.data_ptr()),
+                                       static_cast<nv_bfloat16*>(out.data_ptr()), numel,
+                                       static_cast<int>(blocks), static_cast<int>(threads), algo,
+-                                      enable_pdl, stream);
++                                      enable_pdl, stream,
++                                      static_cast<const nv_bfloat16*>(inp2));
+       break;
+     case float16_code:
+       err = dispatch_one<half>(h, static_cast<const half*>(inp.data_ptr()),
+                                static_cast<half*>(out.data_ptr()), numel, static_cast<int>(blocks),
+-                               static_cast<int>(threads), algo, enable_pdl, stream);
++                               static_cast<int>(threads), algo, enable_pdl, stream,
++                               static_cast<const half*>(inp2));
+       break;
+     default:
+       // The kernel templates carry a generic path, but only the two 2-byte
+@@ -395,6 +408,11 @@
+   }
+ }
+ 
++void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t blocks,
++                         int64_t threads, int64_t variant, bool enable_pdl) {
++  d17_all_reduce_impl(handle, inp, nullptr, out, blocks, threads, variant, enable_pdl);
++}
++
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_memop_supported, pcie_ipc_memop_supported);
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_set_memop_enabled, pcie_ipc_set_memop_enabled);
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_set_ce_slow_hops, pcie_ipc_set_ce_slow_hops);
+@@ -402,3 +420,21 @@
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_init, pcie_ipc_init);
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_dispose, pcie_ipc_dispose);
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_all_reduce, pcie_ipc_all_reduce);
++
++/*!
++ * \brief D17: out = all_reduce(inp + inp2). The sum is rounded once to the
++ *        input dtype, as an elementwise add before the all-reduce would be.
++ *        TP4 SM kernels only; other configurations raise.
++ */
++void pcie_ipc_all_reduce_add(fptr_t handle, TensorView inp, TensorView inp2, TensorView out,
++                             int64_t blocks, int64_t threads, int64_t variant, bool enable_pdl) {
++  TVM_FFI_ICHECK(inp2.IsContiguous()) << "second input must be contiguous";
++  TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(inp.dtype()), encode_dlpack_dtype(inp2.dtype()))
++      << "input dtypes must match";
++  TVM_FFI_ICHECK_EQ(inp.numel(), inp2.numel()) << "inputs must have the same size";
++  TVM_FFI_ICHECK_EQ(inp.device().device_id, inp2.device().device_id)
++      << "inputs must be on the same device";
++  d17_all_reduce_impl(handle, inp, inp2.data_ptr(), out, blocks, threads, variant, enable_pdl);
++}
++
++TVM_FFI_DLL_EXPORT_TYPED_FUNC(pcie_ipc_all_reduce_add, pcie_ipc_all_reduce_add);
+--- a/d17fi/include/flashinfer/comm/pcie_ipc_all_reduce.cuh
++++ b/d17fi/include/flashinfer/comm/pcie_ipc_all_reduce.cuh
+@@ -39,6 +39,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstdio>
+ #include <type_traits>
+ 
+@@ -870,11 +871,23 @@
+ #endif
+ }
+ 
++// D17: load one 16-byte pack of the input, plus the optional second input.
++template <typename T>
++__device__ __forceinline__ uint4 d17_load_in(uint4 const* a, T const* b, int idx) {
++  uint4 v = a[idx];
++  if (b != nullptr) {
++    v = packed_add_u4<T>(v, reinterpret_cast<uint4 const*>(b)[idx]);
++  }
++  return v;
++}
++
+ template <typename T>
+ struct PushOneshotParamData {
+   uint64_t tmp_ptrs[kMaxWorldSize];
+   uint64_t signal_ptrs[kMaxWorldSize];
+   T const* input;
++  // D17: optional second input, summed with `input` before the all-reduce.
++  T const* input2;
+   T* output;
+   int32_t* epoch_slots;
+   // Call-level double-buffer state for this launch's scratch region, bound
+@@ -1076,7 +1089,7 @@
+     // Reduce-scatter, own chunk: stays on this GPU, so it costs no fabric time
+     // and does not need a pass of its own.
+     for (int idx = my_start + tid; idx < my_end; idx += stride) {
+-      store_u4_volatile(local_buffer, my_slot + idx, clear_pos_zero_u4_16(input[idx]));
++      store_u4_volatile(local_buffer, my_slot + idx, clear_pos_zero_u4_16(d17_load_in<T>(input, params.input2, idx)));
+     }
+ 
+     // Reduce-scatter, staged: one destination per pass.
+@@ -1086,7 +1099,7 @@
+       int t_end = (target == WorldSize - 1) ? params.num_packs : t_start + part;
+       auto* target_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[target]);
+       for (int idx = t_start + tid; idx < t_end; idx += stride) {
+-        store_u4_volatile(target_buffer, my_slot + idx, clear_pos_zero_u4_16(input[idx]));
++        store_u4_volatile(target_buffer, my_slot + idx, clear_pos_zero_u4_16(d17_load_in<T>(input, params.input2, idx)));
+       }
+       block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks,
+                     kRingRsPhase0 + p, flag);
+@@ -1268,7 +1281,7 @@
+       int owner = rsag_owner_for_pack<WorldSize>(idx, part);
+       auto* owner_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[owner]);
+       int offset = stage_offset + params.rank * params.rank_stride_packs + idx;
+-      uint4 value = clear_pos_zero_u4_16(input[idx]);
++      uint4 value = clear_pos_zero_u4_16(d17_load_in<T>(input, params.input2, idx));
+       store_u4_volatile(owner_buffer, offset, value);
+     }
+ 
+@@ -2039,7 +2052,7 @@
+   if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
+     uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
+     for (int idx = tid; idx < params.num_packs; idx += stride) {
+-      uint4 value = clear_pos_zero_u4_16(input[idx]);
++      uint4 value = clear_pos_zero_u4_16(d17_load_in<T>(input, params.input2, idx));
+ #pragma unroll
+       for (int peer = 0; peer < WorldSize; ++peer) {
+         auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[peer]);
+@@ -2286,10 +2299,279 @@
+ // 0 < threads <= 1024; numel and max_numel both divisible by the 16-byte pack
+ // width; numel * elem_size <= max_payload_bytes; and blocks % 4 == 0 for
+ // (8, kStaged), since that kernel derives its chunk from blockIdx.x & 3.
++// ---------------------------------------------------------------------------
++// D60: TP4 decode all-reduce with int8 payload (one fp32 scale per 128 values).
++// Same two-phase protocol as ipc_rsag_push_param_kernel (reduce-scatter to the
++// owner, owner reduces and publishes), same scratch region and epoch counter,
++// but every 128-value group travels as 9 16-byte slots: 8 slots of int8 values
++// and one slot {scale bits, 1, 1, 1}. "Any zero byte" marks a slot not yet
++// arrived, so a quantized 0 is sent as 0x80 (-128 never occurs: values are
++// clamped to +-127) and the scale is never 0. Each group is handled by one
++// half-warp. The owner accumulates in fp32, requantizes the sum for the
++// all-gather and writes the dequantized value to its own output too, so every
++// rank ends with identical results.
++// ---------------------------------------------------------------------------
++constexpr int kD60Group = 128;
++constexpr int kD60Slots = 9;
++
++__device__ __forceinline__ bool d60_has_zero_byte(uint32_t x) {
++  return ((x - 0x01010101u) & ~x & 0x80808080u) != 0u;
++}
++
++// Data slots never hold a zero byte; the scale slot is {scale bits, 1, 1, 1}
++// and the fp32 scale can contain zero bytes (1.0f is 0x3f800000), so it is
++// tested per 32-bit word instead.
++__device__ __forceinline__ bool d60_slot_missing(uint4 v, bool scale_slot) {
++  if (scale_slot) return v.x == 0u || v.y == 0u || v.z == 0u || v.w == 0u;
++  return d60_has_zero_byte(v.x) || d60_has_zero_byte(v.y) || d60_has_zero_byte(v.z) ||
++         d60_has_zero_byte(v.w);
++}
++
++__device__ __forceinline__ uint32_t d60_enc4(float a, float b, float c, float d, float inv) {
++  uint32_t out = 0u;
++  float v[4] = {a, b, c, d};
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    int q = __float2int_rn(v[i] * inv);
++    q = max(-127, min(127, q));
++    uint32_t byte = q == 0 ? 0x80u : (static_cast<uint32_t>(q) & 0xffu);
++    out |= byte << (8 * i);
++  }
++  return out;
++}
++
++__device__ __forceinline__ float d60_dec1(uint32_t word, int i) {
++  uint32_t byte = (word >> (8 * i)) & 0xffu;
++  return byte == 0x80u ? 0.f : static_cast<float>(static_cast<int8_t>(byte));
++}
++
++__device__ __forceinline__ float d60_hw_max(float v) {
++#pragma unroll
++  for (int off = 8; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
++  return v;
++}
++
++template <bool UsePdl>
++__global__ __launch_bounds__(1024, 1) void ipc_rsag_i8_kernel(
++    const PushOneshotParamData<nv_bfloat16> __grid_constant__ params) {
++  pdl_grid_sync_const<UsePdl>();
++  int32_t* epoch_slot = params.epoch_slots + blockIdx.x;
++  int epoch = advance_scratch_epoch(params.scratch_state, epoch_slot);
++  const int stage_offset = epoch * params.epoch_stride_packs;
++  constexpr int W = 4;
++  const int num_groups = params.num_packs / (kD60Group / 8);
++  const int part = num_groups / W;
++  const int lane = threadIdx.x & 15;
++  const int half = (threadIdx.x >> 4) & 1;
++  // Warp-uniform loops: both half-warps of a warp take the same trip count, so
++  // the full-mask shuffles below never run with an exited half.
++  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
++  const int warps = (gridDim.x * blockDim.x) >> 5;
++  uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
++  uint4 const* input2 = reinterpret_cast<uint4 const*>(params.input2);
++  auto* local_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[params.rank]);
++  const uint4 reset = {0u, 0u, 0u, 0u};
++  auto owner_of = [&](int g) { return min(g / part, W - 1); };
++
++  // Phase 1: quantize this rank's contribution and push it to the owner.
++  for (int g0 = warp * 2; g0 < num_groups + 1; g0 += warps * 2) {
++    const int g = g0 + half;
++    const bool active = g < num_groups;
++    float f[8];
++    float amax = 0.f;
++    if (active) {
++      const int idx = g * (kD60Group / 8) + lane;
++      uint4 a = input[idx];
++      __nv_bfloat162 const* ah = reinterpret_cast<__nv_bfloat162 const*>(&a);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        float2 t = __bfloat1622float2(ah[i]);
++        f[2 * i] = t.x;
++        f[2 * i + 1] = t.y;
++      }
++      if (input2 != nullptr) {
++        uint4 b = input2[idx];
++        __nv_bfloat162 const* bh = reinterpret_cast<__nv_bfloat162 const*>(&b);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          float2 t = __bfloat1622float2(bh[i]);
++          f[2 * i] += t.x;
++          f[2 * i + 1] += t.y;
++        }
++      }
++#pragma unroll
++      for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
++    } else {
++#pragma unroll
++      for (int i = 0; i < 8; ++i) f[i] = 0.f;
++    }
++    amax = d60_hw_max(amax);
++    const float inv = amax > 0.f ? 127.f / amax : 0.f;
++    const float scale = amax > 0.f ? amax / 127.f : 1e-30f;
++    uint32_t lo = d60_enc4(f[0], f[1], f[2], f[3], inv);
++    uint32_t hi = d60_enc4(f[4], f[5], f[6], f[7], inv);
++    uint32_t nlo = __shfl_down_sync(0xffffffffu, lo, 1);
++    uint32_t nhi = __shfl_down_sync(0xffffffffu, hi, 1);
++    if (active) {
++      const int owner = owner_of(g);
++      auto* owner_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[owner]);
++      const int base = stage_offset + params.rank * params.rank_stride_packs + g * kD60Slots;
++      if ((lane & 1) == 0) {
++        store_u4_volatile(owner_buffer, base + (lane >> 1), make_uint4(lo, hi, nlo, nhi));
++      }
++      if (lane == 0) {
++        store_u4_volatile(owner_buffer, base + 8, make_uint4(__float_as_uint(scale), 1u, 1u, 1u));
++      }
++    }
++  }
++
++  // Phase 2: reduce the owned groups, requantize, write own output, publish.
++  const int g_start = params.rank * part;
++  const int g_end = params.rank == W - 1 ? num_groups : g_start + part;
++  for (int g0 = g_start + warp * 2; g0 < g_end + 1; g0 += warps * 2) {
++    const int g = g0 + half;
++    const bool active = g < g_end;
++    uint4 slot[W];
++#pragma unroll
++    for (int p = 0; p < W; ++p) slot[p] = reset;
++    if (active && lane <= 8) {
++#pragma unroll
++      for (int p = 0; p < W; ++p) {
++        const int off = stage_offset + p * params.rank_stride_packs + g * kD60Slots + lane;
++        do {
++          slot[p] = load_u4_volatile(local_buffer, off);
++        } while (d60_slot_missing(slot[p], lane == 8));
++      }
++    }
++    __syncwarp();
++    float acc[16];
++#pragma unroll
++    for (int i = 0; i < 16; ++i) acc[i] = 0.f;
++#pragma unroll
++    for (int p = 0; p < W; ++p) {
++      const float s = __uint_as_float(__shfl_sync(0xffffffffu, slot[p].x, (threadIdx.x & 16) | 8));
++      if (lane < 8) {
++        uint32_t w[4] = {slot[p].x, slot[p].y, slot[p].z, slot[p].w};
++#pragma unroll
++        for (int k = 0; k < 4; ++k)
++#pragma unroll
++          for (int i = 0; i < 4; ++i) acc[4 * k + i] += d60_dec1(w[k], i) * s;
++      }
++    }
++    float amax = 0.f;
++    if (lane < 8) {
++#pragma unroll
++      for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(acc[i]));
++    }
++    amax = d60_hw_max(amax);
++    const float inv = amax > 0.f ? 127.f / amax : 0.f;
++    const float scale = amax > 0.f ? amax / 127.f : 1e-30f;
++    if (active && lane <= 8) {
++#pragma unroll
++      for (int p = 0; p < W; ++p) {
++        store_u4_volatile(local_buffer,
++                          stage_offset + p * params.rank_stride_packs + g * kD60Slots + lane, reset);
++      }
++    }
++    if (active && lane < 8) {
++      uint4 q = make_uint4(d60_enc4(acc[0], acc[1], acc[2], acc[3], inv),
++                           d60_enc4(acc[4], acc[5], acc[6], acc[7], inv),
++                           d60_enc4(acc[8], acc[9], acc[10], acc[11], inv),
++                           d60_enc4(acc[12], acc[13], acc[14], acc[15], inv));
++      uint32_t w[4] = {q.x, q.y, q.z, q.w};
++      alignas(16) __nv_bfloat162 o[8];
++#pragma unroll
++      for (int k = 0; k < 4; ++k) {
++        o[2 * k] = __floats2bfloat162_rn(d60_dec1(w[k], 0) * scale, d60_dec1(w[k], 1) * scale);
++        o[2 * k + 1] = __floats2bfloat162_rn(d60_dec1(w[k], 2) * scale, d60_dec1(w[k], 3) * scale);
++      }
++      uint4* out = reinterpret_cast<uint4*>(params.output) + g * (kD60Group / 8) + lane * 2;
++      out[0] = *reinterpret_cast<uint4*>(&o[0]);
++      out[1] = *reinterpret_cast<uint4*>(&o[4]);
++#pragma unroll
++      for (int p = 0; p < W; ++p) {
++        if (p == params.rank) continue;
++        auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[p]);
++        store_u4_volatile(peer_buffer,
++                          stage_offset + params.rank * params.rank_stride_packs + g * kD60Slots + lane, q);
++      }
++    }
++    if (active && lane == 8) {
++      const uint4 sv = make_uint4(__float_as_uint(scale), 1u, 1u, 1u);
++#pragma unroll
++      for (int p = 0; p < W; ++p) {
++        if (p == params.rank) continue;
++        auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[p]);
++        store_u4_volatile(peer_buffer,
++                          stage_offset + params.rank * params.rank_stride_packs + g * kD60Slots + 8, sv);
++      }
++    }
++  }
++
++  // Phase 3: receive the other owners' results.
++  for (int g0 = warp * 2; g0 < num_groups + 1; g0 += warps * 2) {
++    const int g = g0 + half;
++    const bool active = g < num_groups && owner_of(g) != params.rank;
++    uint4 v = reset;
++    const int owner = g < num_groups ? owner_of(g) : 0;
++    const int off = stage_offset + owner * params.rank_stride_packs + g * kD60Slots + lane;
++    if (active && lane <= 8) {
++      do {
++        v = load_u4_volatile(local_buffer, off);
++      } while (d60_slot_missing(v, lane == 8));
++    }
++    __syncwarp();
++    const float s = __uint_as_float(__shfl_sync(0xffffffffu, v.x, (threadIdx.x & 16) | 8));
++    if (active && lane < 8) {
++      uint32_t w[4] = {v.x, v.y, v.z, v.w};
++      alignas(16) __nv_bfloat162 o[8];
++#pragma unroll
++      for (int k = 0; k < 4; ++k) {
++        o[2 * k] = __floats2bfloat162_rn(d60_dec1(w[k], 0) * s, d60_dec1(w[k], 1) * s);
++        o[2 * k + 1] = __floats2bfloat162_rn(d60_dec1(w[k], 2) * s, d60_dec1(w[k], 3) * s);
++      }
++      uint4* out = reinterpret_cast<uint4*>(params.output) + g * (kD60Group / 8) + lane * 2;
++      out[0] = *reinterpret_cast<uint4*>(&o[0]);
++      out[1] = *reinterpret_cast<uint4*>(&o[4]);
++    }
++    if (active && lane <= 8) store_u4_volatile(local_buffer, off, reset);
++  }
++  debug_commit_per_block_epoch(epoch_slot, epoch);
++}
++
++__host__ inline bool d60_enabled(int64_t numel) {
++  static const int mode = [] {
++    // Exactly "1", as pcie_ipc_tuning.py reads it. All TP ranks run in one
++    // container and see the same environment; ranks that disagreed would launch
++    // different kernels for one collective and hang.
++    const char* e = getenv("D60_I8");
++    return (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++  }();
++  static const int64_t max_numel = [] {
++    const char* e = getenv("D60_MAXN");
++    return e != nullptr ? static_cast<int64_t>(atoll(e)) : static_cast<int64_t>(32 * 2560);
++  }();
++  // Below ~16 rows of 2560 the bf16 kernels are latency-bound and faster (arbench4,
++  // 12-20: 4 rows 3.84 vs 5.59 us), so the int8 path starts at D60_MINN elements.
++  static const int64_t min_numel = [] {
++    const char* e = getenv("D60_MINN");
++    return e != nullptr ? static_cast<int64_t>(atoll(e)) : static_cast<int64_t>(24 * 2560);
++  }();
++  return mode == 1 && numel % kD60Group == 0 && numel / kD60Group >= 4 && numel >= min_numel &&
++         numel <= max_numel;
++}
++
+ template <typename T>
+ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews& views, int rank,
+                        int world_size, int max_blocks, int64_t max_numel, int blocks, int threads,
+-                       Variant variant, bool use_pdl, cudaStream_t stream) {
++                       Variant variant, bool use_pdl, cudaStream_t stream,
++                       const T* input2 = nullptr) {
++  // D17: the second input is read only by the TP4 SM kernels.
++  if (input2 != nullptr &&
++      (world_size != 4 || !(variant == Variant::kUnstaged || variant == Variant::kStaged ||
++                            variant == Variant::kStagedRing))) {
++    return cudaErrorInvalidValue;
++  }
+   // The copy-engine ring is a different protocol with its own launcher; csrc
+   // routes it before reaching here. Refused explicitly because the
+   // world_size == 2 branch below selects on `variant == kStaged` and would
+@@ -2346,6 +2628,7 @@
+     params.signal_ptrs[peer] = views.signal[peer];
+   }
+   params.input = input;
++  params.input2 = input2;
+   params.output = output;
+   params.epoch_slots = views.self_signal;
+   params.scratch_state = views.self_signal + scratch_state_offset(max_blocks, world_size, region);
+@@ -2376,6 +2659,11 @@
+       case Variant::kUnstaged:                                                             \
+         return FI_PCIE_IPC_LAUNCH((push_oneshot_param_kernel<T, 4, PDL, false>), PDL);     \
+       case Variant::kStaged:                                                               \
++        if constexpr (std::is_same_v<T, nv_bfloat16>) {                                    \
++          if (d60_enabled(numel) && threads % 32 == 0) {                                   \
++            return FI_PCIE_IPC_LAUNCH((ipc_rsag_i8_kernel<PDL>), PDL);                     \
++          }                                                                                \
++        }                                                                                  \
+         return FI_PCIE_IPC_LAUNCH((ipc_rsag_push_param_kernel<T, 4, PDL>), PDL);           \
+       case Variant::kStagedRing:                                                           \
+         return FI_PCIE_IPC_LAUNCH((ipc_rsag_ring_push_param_kernel<T, 4, PDL>), PDL);      \
