@@ -39,19 +39,7 @@ These are the tools behind every performance number I publish. The point of this
 
 ## Upstream work from this setup
 
-Bugs and slowdowns we hit while serving this model, sent upstream. Status as of 2026-12-27: 2 FlashInfer PRs, 1 llama.cpp PR, 8 vLLM PRs of ours (6 open, plus #70709, the first version of #74668, and #75337, closed after the cause turned out to be a defective GPU, described below), and one co-authored vLLM PR that was merged.
-
-- [flashinfer#10148](https://github.com/flashinfer-ai/flashinfer/pull/10148): run the W4A16 NVFP4 MoE unpadded when the per-rank intermediate size is 32 mod 64 (160 here instead of 192). Decode +5.1% single, +8.1% 8-way, 4 GB more free memory per card (open)
-- [flashinfer#10147](https://github.com/flashinfer-ai/flashinfer/pull/10147): keep the b12x W4A16 activation swizzle inside one row for tile_k = 32 (found with the no-padding patch, open)
-- [llama.cpp#35147](https://github.com/ggml-org/llama.cpp/pull/35147): avoid Vulkan device loss on RTX 5090 with BF16 models (coopmat2 matmul with f32 accumulators). The cause is an NVIDIA driver bug we [reported](https://forums.developer.nvidia.com/t/vulkan-621-47-device-lost-local-memory-backing-size-wraps-at-32-bits-above-16448-bytes-thread/393078): the per-thread local-memory backing size wraps at 32 bits above 16,448 bytes, so the large tile, which spills, loses the device. The PR stops using that tile for f32-accumulator matmuls. Public repro on Qwen3-0.6B and Qwen3-1.7B BF16: 15 of 16 runs crashed on master, 0 of 16 with the PR (open)
-- [vllm#70698](https://github.com/vllm-project/vllm/pull/70698): allow `expandable_segments` with `SimpleCPUOffloadConnector`. Our fix for a prefill OOM caused by allocator fragmentation, in service since 11-21 (open)
-- [vllm#70703](https://github.com/vllm-project/vllm/pull/70703): keep FlashInfer's context-parallel prefill route for GDN when it would be picked. On current main: 3.8% lower time to finish two concurrent cold prefills that share one step (0.795 → 0.765 s). The earlier −3.3% cold 60K TTFT was on an older nightly, where 4096-token steps still reached that route (open)
-- [vllm#74668](https://github.com/vllm-project/vllm/pull/74668): per-layer `--linear-backend` patterns, which also fixes the FP8 draft `lm_head` failure of issue [#70671](https://github.com/vllm-project/vllm/issues/70671) (open). It replaces our earlier [vllm#70709](https://github.com/vllm-project/vllm/pull/70709) (closed)
-- [vllm#70616](https://github.com/vllm-project/vllm/pull/70616): fall back per layer when a forced `--linear-backend` cannot run an NVFP4 shape (open)
-- [vllm#70613](https://github.com/vllm-project/vllm/pull/70613): name the layer in the NVFP4 in-features alignment error, issue [#70607](https://github.com/vllm-project/vllm/issues/70607) (open)
-- [vllm#70617](https://github.com/vllm-project/vllm/pull/70617): warn when a top-level `hf_overrides` key only exists in `text_config` (open)
-- [vllm#72364](https://github.com/vllm-project/vllm/pull/72364): DFlash/DSpark speculative decoding for Qwen4Exp, which feeds the DFlash drafter the hyper-connection mean it was trained on. Co-authored, merged 12-18
-- [vllm#75337](https://github.com/vllm-project/vllm/pull/75337) (closed): a workaround for wrong tokens under MTP, traced to a scale conversion (`cvt.rn.bf16x2.ue8m0x2`) giving wrong values in two lanes. A per-SM test then showed it was one defective SM on one card (the other three cards: 0 errors in 1.78 billion conversions each), not an SM120 bug. We closed this PR and flashinfer#11043 and replaced the card.
+The list of our upstream PRs (FlashInfer, llama.cpp, vLLM) moved to the recipe repo: [qwen3.8-flash-next-rtx5090-vllm, Upstream work from this setup](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm#upstream-work-from-this-setup).
 
 ## Headline results (all reproducible with these scripts)
 
