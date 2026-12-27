@@ -1,8 +1,10 @@
 # llm-inference-bench
 
-Reproducible benchmark harnesses and measurement discipline for multi-GPU LLM serving — developed on a 4×RTX 5090 rig (PEX88096 switch, vLLM TP4 (+EP on r10), Qwen3.8-Flash-Next NVFP4 / FP4-Local, MTP speculative decoding; see companion repos [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) for the serving recipe and [`rtx-5090-p2p-pex88096-consumer-platform`](https://github.com/Harry-2546/rtx-5090-p2p-pex88096-consumer-platform) for the hardware).
+Benchmark harnesses, raw measurements and the measurement rules behind every performance number in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) (the serving recipe) and [`rtx-5090-p2p-pex88096-consumer-platform`](https://github.com/Harry-2546/rtx-5090-p2p-pex88096-consumer-platform) (the hardware).
 
-These are the tools behind every performance number I publish. The point of this repo is less the scripts and more the **rules they enforce**.
+The current pages were measured on one machine with four RTX 5090s behind a PEX88096 PCIe switch, serving Qwen3.8-Flash-Next (NVFP4 checkpoint) on upstream vLLM nightly with pure TP4, FlashInfer b12x MoE kernels, MTP speculative decoding and a CPU KV tier. The older pages also cover the r10 community image (TP4 + EP) and the Strata and Basalt engines.
+
+The scripts matter less than the **rules they enforce**.
 
 ## Methodology rules (learned the hard way)
 
@@ -27,7 +29,7 @@ These are the tools behind every performance number I publish. The point of this
 | `pc2/bench/*.log` | Raw run logs, untouched (the mess is the evidence) |
 | `pc2/scripts/pc2speed` | Live serving dashboard: single/concurrent/prefill/acceptance + 24 h recompute-vs-total-time ratio (prefix-cache thrash visibility) |
 | `pc2/prod-2026-12-24/` | **Current production (12-24)**: same-probe speed against 11-21 (fastprobe), replay step time against 12-04, step time at 1–8 requests, where a single-stream step goes, quality gates, and every production change from 12-08 to 12-24 with its measured effect |
-| `pc2/recipe-2026-12-23/` | **Latest published patch set**: the 12-23 production build (`prodn101e`) on nightly `c389fd6fa`, as five diffs against the image plus our modules, the D17/D60 CUDA included, with a per-file table and SHA256SUMS. `build_patches.sh` and `serve.sh` in the serving repo build and launch it. The 12-24 changes are not in it yet |
+| `pc2/recipe-2026-12-23/` | **Latest published patch set**: the 12-23 production build (`prodn101e`) on nightly `c389fd6fa`, as five diffs against the image plus our modules, the D17/D60 CUDA included, with a per-file table and SHA256SUMS. The serving repo ships the same files in `patches/2026-12-23`, and its `build_patches.sh` and `serve.sh` build and launch them. The 12-24 changes are not in it yet |
 | `pc2/bench-2026-12-04/` | **Decode bottleneck work (12-03/04)**: step-time breakdown, about 30 configs and upstream PRs tested against an agent-workload replay, MTP K=3 vs K=4 (paired), why short benchmarks mislead on acceptance and the 24-call mini2, raw results |
 | `pc2/recipe-2026-12-08/` | 12-08 patch set (production 12-08 to 12-09): the 12-04 recipe + FP8 hyper-connection weights and small-linear bf16 GEMV for decode (12-07) + small TP all-gathers and the n-gram embedding all-reduce over FlashInfer PCIe IPC (12-08). Decode step 6.05 → 5.56 ms, diffs and alternated-restart results |
 | `pc2/recipe-2026-12-04/` | 12-04 production recipe: nightly `1b7ddf0ef7` + ported patches + SM120 HC small-M dispatch, MTP K=3, launch scripts and diffs |
