@@ -2,7 +2,7 @@
 
 Benchmark harnesses, raw measurements and the measurement rules behind every performance number in [`qwen3.8-flash-next-rtx5090-vllm`](https://github.com/Harry-2546/qwen3.8-flash-next-rtx5090-vllm) (the serving recipe) and [`rtx-5090-p2p-pex88096-consumer-platform`](https://github.com/Harry-2546/rtx-5090-p2p-pex88096-consumer-platform) (the hardware).
 
-The current pages were measured on one machine with four RTX 5090s behind a PEX88096 PCIe switch, serving Qwen3.8-Flash-Next (NVFP4 checkpoint) on upstream vLLM nightly with pure TP4, FlashInfer b12x MoE kernels, MTP speculative decoding and a CPU KV tier. The older pages also cover the r10 community image (TP4 + EP) and the Strata and Basalt engines.
+The current pages were measured on one machine with four RTX 5090s behind a PEX88096 PCIe switch, serving Qwen3.8-Flash-Next (NVFP4 checkpoint) on upstream vLLM nightly with pure TP4, FlashInfer b12x MoE kernels, MTP speculative decoding and a CPU KV tier. The older pages also cover the r10 community image (TP4 + EP), the Strata and Basalt engines, and cross-rig comparisons (`strata/`).
 
 The scripts matter less than the **rules they enforce**.
 
